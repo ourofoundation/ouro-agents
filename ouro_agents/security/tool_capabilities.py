@@ -74,6 +74,8 @@ OURO_TOOL_CAPABILITIES: dict[str, Capability] = {
     "ouro:update_route": Capability.UPDATE_ASSET,
     # Routes/actions
     "ouro:execute_route": Capability.EXECUTE_ROUTE,
+    # Stops a run the agent started; billed like the run itself
+    "ouro:cancel_action": Capability.EXECUTE_ROUTE,
     "ouro:get_action": Capability.READ_PLATFORM,
     "ouro:list_route_actions": Capability.READ_PLATFORM,
     "ouro:list_my_actions": Capability.READ_PLATFORM,
