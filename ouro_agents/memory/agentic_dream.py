@@ -20,7 +20,13 @@ from .dream import (
     run_refinement_phase,
     write_dream_status,
 )
-from .dream_git import DreamSnapshot, diff_snapshots, find_git_root, snapshot
+from .dream_git import (
+    DreamSnapshot,
+    diff_snapshots,
+    find_git_root,
+    run_git,
+    snapshot,
+)
 from .naming import period_key, period_key_offset
 
 logger = logging.getLogger(__name__)
@@ -208,14 +214,7 @@ def _current_git_snapshot(workspace: Path) -> DreamSnapshot | None:
     root = find_git_root(workspace)
     if root is None:
         return None
-    import subprocess
-
-    result = subprocess.run(
-        ["git", "-C", str(root), "rev-parse", "HEAD"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    result = run_git(root, "rev-parse", "HEAD")
     return DreamSnapshot(kind="git", ref=result.stdout.strip(), changed=False)
 
 

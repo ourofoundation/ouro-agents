@@ -8,8 +8,7 @@ Levels:
 - ``remote``: an HTTPS GitHub ``origin`` plus a non-empty ``GH_TOKEN``
   forwarded into the sandbox, so ``git push`` and ``gh pr create`` can work.
 
-Detection runs on the host at startup and never touches the network, so
-``remote`` means "configured", not "verified".
+Detection runs at startup and never touches the network, so ``remote`` means "configured", not "verified".
 """
 
 from __future__ import annotations
@@ -49,14 +48,11 @@ class GitCapability:
 
 
 def _origin_url(repo: Path) -> Optional[str]:
+    from .memory.dream_git import run_git
+
     try:
-        result = subprocess.run(
-            ["git", "-C", str(repo), "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except (OSError, subprocess.CalledProcessError):
+        result = run_git(repo, "remote", "get-url", "origin")
+    except (OSError, subprocess.SubprocessError):
         return None
     return result.stdout.strip() or None
 

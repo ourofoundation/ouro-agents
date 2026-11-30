@@ -284,6 +284,7 @@ def test_stdio_python_command_uses_running_interpreter(monkeypatch):
     agent._mcp_connections = []
     agent._mcp_locks = McpServerLocks()
     agent._mcp_server_env = lambda server: {}
+    agent._mcp_server_cwd = lambda: None
     agent._register_mcp_tools = lambda server, tools, lock_stdio=False: None
 
     server = MCPServerConfig(

@@ -37,6 +37,7 @@ from .security.policy import (
     actor_role_for,
     resolve_envelope,
 )
+from .security.workspace_guard import make_process_undumpable
 from .startup import print_startup_summary
 from .tools.agent_base import extract_terminal_no_action
 from .utils.conversation import INTERRUPTED_REPLY_PREFIX
@@ -158,6 +159,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     set_display(
         OuroDisplay(show_reasoning_in_summary=config.display.usage_table.show_reasoning)
     )
+    if config.agent.sandbox.mode == "docker":
+        make_process_undumpable()
     agent_instance = OuroAgent(config)
     agent_instance.connect_mcp()
     event_pool = EventPool(config.event_pooling, _run_event_task)

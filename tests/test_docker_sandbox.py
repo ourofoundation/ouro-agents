@@ -119,6 +119,81 @@ class TestDockerSandboxSession(unittest.TestCase):
             self.assertNotIn("SHOULD_NOT_PASS", args)
             self.assertEqual(args[-5:-1], ["test-image:latest", "python", "-u", "-c"])
 
+    def _args(self, workspace, **config):
+        session = DockerSandboxSession(
+            config=SandboxConfig(mode="docker", user="1000:1000", **config),
+            workspace=Path(workspace),
+        )
+        return session._docker_run_args()
+
+    def test_config_and_env_files_in_the_workspace_are_sealed(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "services").mkdir()
+            for name in (".env", "agent.json", "services/.env"):
+                (root / name).write_text("x")
+            args = self._args(
+                tmp,
+                config_file=root / "agent.json",
+                # One file under several spellings must be mounted once.
+                env_files=[root / ".env", root / "services/../.env", root / "missing.env"],
+                hidden_paths=["services/.env", ".env"],
+            )
+        targets = [a.split("target=")[1] for a in args if "target=" in a]
+        self.assertEqual(len(targets), len(set(targets)))
+        null = f"type=bind,source={root}/protected/.sealed,target=/workspace/"
+        self.assertIn(f"{null}.env,readonly", args)
+        self.assertIn(f"{null}services/.env,readonly", args)
+        self.assertIn(
+            f"type=bind,source={root}/agent.json,target=/workspace/agent.json,readonly",
+            args,
+        )
+        self.assertFalse(any("missing.env" in arg for arg in args))
+
+    def test_files_outside_the_workspace_need_no_seal(self):
+        with TemporaryDirectory() as tmp, TemporaryDirectory() as etc:
+            config_file = Path(etc) / "agent.json"
+            config_file.write_text("{}")
+            args = self._args(tmp, config_file=config_file)
+        self.assertEqual(args.count("--mount"), 2)
+
+    def test_podman_runs_rootless_without_a_route_to_the_host(self):
+        with TemporaryDirectory() as tmp:
+            session = DockerSandboxSession(
+                config=SandboxConfig(mode="docker", engine="podman"),
+                workspace=Path(tmp),
+            )
+            args = session._docker_run_args()
+        self.assertEqual(args[0], "podman")
+        self.assertEqual(args[args.index("--user") + 1], "0:0")
+        self.assertNotIn("--memory", args)
+        self.assertNotIn("--userns", args)
+        self.assertEqual(args[args.index("--pull") + 1], "never")
+        self.assertEqual(
+            args[args.index("--network") + 1], "pasta:--map-guest-addr,none"
+        )
+
+    def test_engine_process_does_not_inherit_agent_secrets(self):
+        env = {"PATH": "/bin", "XDG_RUNTIME_DIR": "/run/user/1", "OURO_API_KEY": "k",
+               "OPENROUTER_API_KEY": "secret"}
+        config = SandboxConfig(env_allowlist=["OURO_API_KEY"])
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(
+                set(docker_sandbox._engine_env(config)),
+                {"PATH", "XDG_RUNTIME_DIR", "OURO_API_KEY"},
+            )
+
+    def test_sandboxed_git_has_no_network_and_no_secrets(self):
+        config = SandboxConfig(mode="docker", image="img:1", env_allowlist=["OURO_API_KEY"])
+        with TemporaryDirectory() as tmp, patch.object(
+            docker_sandbox.subprocess, "run"
+        ) as run:
+            docker_sandbox.run_sandboxed_git(config, Path(tmp), "status")
+        args = run.call_args.args[0]
+        self.assertEqual(args[args.index("--network") + 1], "none")
+        self.assertNotIn("OURO_API_KEY", args)
+        self.assertEqual(args[-3:], ["img:1", "git", "status"])
+
     def test_package_validation_uses_docker_session(self):
         class FakeSession:
             def __init__(self, **kwargs):

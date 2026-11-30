@@ -102,6 +102,8 @@ from .security.tool_capabilities import (
 )
 from .tool_preloads import filter_preloads, merge_preloads
 from .git_capability import detect_git_capability, log_git_capability
+from .memory.dream_git import configure_sandboxed_git
+from .security.workspace_guard import guard_workspace
 from .skills import get_skill_directory, load_startup_skills, set_skill_capabilities
 from .soul import build_prompt
 from .subagents.context import SubAgentUsage
@@ -225,10 +227,32 @@ RunResponseCallback = Callable[[str], None]
 class OuroAgent:
     def __init__(self, config: OuroAgentsConfig):
         self.config = config
+        self._workspace = config.agent.workspace
+
+        # Migrate harness paths into protected/ BEFORE opening Chroma / runs.db,
+        # otherwise create_memory_backend mkdir's an empty protected/memory and
+        # the migrate step skips the real store.
+        from .tools.workspace_paths import (
+            configure_external_data_dir,
+            migrate_protected_workspace,
+            protected_data,
+            protected_root,
+            protected_runs_db,
+        )
+
+        configure_external_data_dir(
+            self._workspace,
+            config.agent.data_dir,
+        )
+        migrate_protected_workspace(self._workspace)
+        if config.agent.sandbox.mode == "docker":
+            guard_workspace(self._workspace, protected_root(self._workspace))
+
         soul_path = config.agent.workspace / "SOUL.md"
         self.soul = soul_path.read_text() if soul_path.exists() else ""
         notes_path = config.agent.workspace / "NOTES.md"
         self.notes = notes_path.read_text() if notes_path.exists() else ""
+        configure_sandboxed_git(config.agent.workspace, config.agent.sandbox)
         self.git_capability = detect_git_capability(
             config.agent.workspace, config.agent.sandbox
         )
@@ -242,23 +266,6 @@ class OuroAgent:
         # model build, memory backend, heartbeat pre-reset). Live runs bind a
         # fresh RunContext so overlapping modes do not share these.
         self._usage_tracker = UsageTracker()
-        self._workspace = config.agent.workspace
-
-        # Migrate harness paths into protected/ BEFORE opening Chroma / runs.db,
-        # otherwise create_memory_backend mkdir's an empty protected/memory and
-        # the migrate step skips the real store.
-        from .tools.workspace_paths import (
-            configure_external_data_dir,
-            migrate_protected_workspace,
-            protected_data,
-            protected_runs_db,
-        )
-
-        configure_external_data_dir(
-            self._workspace,
-            config.agent.data_dir,
-        )
-        migrate_protected_workspace(self._workspace)
 
         self.memory = create_memory_backend(
             config.memory,
@@ -1638,6 +1645,7 @@ class OuroAgent:
                     command=command,
                     args=server.args or [],
                     env=self._mcp_server_env(server),
+                    cwd=self._mcp_server_cwd(),
                 )
                 connection = MCPConnection(partial(stdio_client, server_params))
                 tools = connection.open()
@@ -1662,6 +1670,7 @@ class OuroAgent:
                         args=server.args,
                         env=env,
                         url=server.url,
+                        cwd=self._mcp_server_cwd(),
                     )
                     self._managed_mcp.append(managed)
                 api_key = env.get("OURO_API_KEY")
@@ -1680,6 +1689,18 @@ class OuroAgent:
                 )
             except Exception as e:
                 logger.error("Failed to connect to MCP server %s: %s", server.name, e)
+
+    def _mcp_server_cwd(self) -> str | None:
+        """Start MCP servers outside the workspace when a sandbox can write it.
+
+        ``python -m`` and ``npx`` load code and config from the current
+        directory, so a file planted there would run outside the sandbox.
+        """
+        if self.config.agent.sandbox.mode != "docker":
+            return None
+        from .tools.workspace_paths import ensure_protected_dir
+
+        return str(ensure_protected_dir(self._workspace).resolve())
 
     def _mcp_server_env(self, server: MCPServerConfig) -> dict[str, str]:
         env = dict(server.env or {})

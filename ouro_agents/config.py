@@ -265,6 +265,10 @@ class SandboxConfig(BaseModel):
     """Execution sandbox settings for ``run_python``."""
 
     mode: Literal["local", "docker"] = "local"
+    # Container CLI behind ``mode: docker``. ``podman`` runs rootless, so the
+    # agent's user needs no access to a root-owned container daemon. Under
+    # podman, memory/cpu/pid limits are the systemd unit's, not the container's.
+    engine: Literal["docker", "podman"] = "docker"
     python_packages: List[str] = Field(default_factory=list)
     image: str = "ouro-agents-sandbox:latest"
     workspace_mount: str = "/workspace"
@@ -281,6 +285,13 @@ class SandboxConfig(BaseModel):
     user: Optional[str] = None
     no_new_privileges: bool = True
     drop_capabilities: bool = True
+    # Workspace files the sandbox must not see, relative to the workspace.
+    # The config file and env files are always sealed.
+    hidden_paths: List[str] = Field(default_factory=list)
+
+    # Runtime-resolved by ``load_from_file``; never read from config files.
+    config_file: Optional[Path] = Field(default=None, exclude=True)
+    env_files: List[Path] = Field(default_factory=list, exclude=True)
 
     def agent_facing_root(self, workspace: Path) -> str:
         """Path string to show the agent as its workspace root.
@@ -1185,4 +1196,10 @@ class OuroAgentsConfig(BaseSettings):
         if isinstance(run_log_section, dict) and run_log_section.get("path"):
             run_log_section["path"] = resolve_project_path(run_log_section["path"])
 
-        return cls(**expanded_data)
+        config = cls(**expanded_data)
+        sandbox = config.agent.sandbox
+        sandbox.config_file = path
+        sandbox.env_files = [
+            Path(p).absolute() for p in {str(default_env_file), str(env_file or "")} if p
+        ]
+        return config

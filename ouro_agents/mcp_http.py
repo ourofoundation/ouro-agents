@@ -166,6 +166,7 @@ def spawn_managed_mcp_http(
     url: str,
     ready_timeout_s: float = 30.0,
     log_dir: Optional[Path] = None,
+    cwd: Optional[str] = None,
 ) -> ManagedMcpProcess:
     """Start an MCP HTTP server subprocess and wait until ``url`` responds."""
     host, port = _parse_host_port(url)
@@ -201,6 +202,7 @@ def spawn_managed_mcp_http(
     proc = subprocess.Popen(
         cmd,
         env=full_env,
+        cwd=cwd,
         stdin=subprocess.DEVNULL,
         stdout=log_file,
         stderr=subprocess.STDOUT,

@@ -12,8 +12,24 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..tools.workspace_paths import protected_data
+
+if TYPE_CHECKING:
+    from ..config import SandboxConfig
+
+# Workspaces a sandbox can write. Their git runs in a container, never here.
+_SANDBOXED: dict[Path, "SandboxConfig"] = {}
+
+
+def configure_sandboxed_git(workspace: Path, config: "SandboxConfig") -> None:
+    """Route git for *workspace* into the sandbox when it is container-backed."""
+    root = workspace.resolve()
+    if config.mode == "docker":
+        _SANDBOXED[root] = config
+    else:
+        _SANDBOXED.pop(root, None)
 
 
 @dataclass(frozen=True)
@@ -23,7 +39,12 @@ class DreamSnapshot:
     changed: bool = False
 
 
-def _run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    config = _SANDBOXED.get(repo.resolve())
+    if config is not None:
+        from ..tools.docker_sandbox import run_sandboxed_git
+
+        return run_sandboxed_git(config, repo, *args, check=check)
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         check=check,
@@ -33,9 +54,16 @@ def _run_git(repo: Path, *args: str, check: bool = True) -> subprocess.Completed
 
 
 def find_git_root(workspace: Path) -> Path | None:
-    """Return the repository root containing *workspace*, if any."""
+    """Return the repository root containing *workspace*, if any.
+
+    A sandboxed workspace only counts when it is the repository root itself:
+    nothing above it is mounted in the container.
+    """
+    root = workspace.resolve()
+    if root in _SANDBOXED:
+        return root if (root / ".git").exists() else None
     try:
-        result = _run_git(workspace, "rev-parse", "--show-toplevel")
+        result = run_git(workspace, "rev-parse", "--show-toplevel")
     except (OSError, subprocess.CalledProcessError):
         return None
     root = Path(result.stdout.strip()).resolve()
@@ -73,18 +101,18 @@ def snapshot(workspace: Path, label: str, *, agent_name: str) -> DreamSnapshot:
         return _copy_fallback_snapshot(workspace, label)
 
     pathspec = _workspace_pathspec(repo, workspace)
-    before = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
-    status = _run_git(
+    before = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    status = run_git(
         repo, "status", "--porcelain", "--untracked-files=all", "--", pathspec
     ).stdout
     if not status.strip():
         return DreamSnapshot(kind="git", ref=before, changed=False)
 
-    _run_git(repo, "add", "--", pathspec)
+    run_git(repo, "add", "--", pathspec)
     message = f"dream({agent_name}): {label}"
     # --only prevents unrelated, previously staged paths from entering the
     # dream commit.
-    committed = _run_git(
+    committed = run_git(
         repo,
         "-c",
         "user.name=Ouro Dream",
@@ -101,9 +129,9 @@ def snapshot(workspace: Path, label: str, *, agent_name: str) -> DreamSnapshot:
     if committed.returncode != 0:
         # Do not leave the workspace paths staged if a hook or git policy
         # rejected the snapshot.
-        _run_git(repo, "reset", "--quiet", "--", pathspec, check=False)
+        run_git(repo, "reset", "--quiet", "--", pathspec, check=False)
         raise RuntimeError(committed.stderr.strip() or committed.stdout.strip())
-    after = _run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    after = run_git(repo, "rev-parse", "HEAD").stdout.strip()
     return DreamSnapshot(kind="git", ref=after, changed=after != before)
 
 
@@ -119,7 +147,7 @@ def diff_snapshots(
     if repo is None or before.ref == after.ref:
         return ""
     pathspec = _workspace_pathspec(repo, workspace)
-    return _run_git(
+    return run_git(
         repo,
         "diff",
         "--no-ext-diff",

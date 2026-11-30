@@ -290,6 +290,150 @@ def _package_import_code(packages: list[str]) -> str:
     )
 
 
+# What a container CLI needs from its caller. The agent's own secrets are not
+# on the list: only ``env_allowlist`` names are added, and only those reach the
+# container.
+_ENGINE_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR")
+_ENGINE_ENV_PREFIXES = ("DOCKER_", "CONTAINER", "XDG_", "LC_")
+
+
+def _engine_env(config: SandboxConfig) -> dict[str, str]:
+    allowed = {*_ENGINE_ENV, *config.env_allowlist}
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key in allowed or key.startswith(_ENGINE_ENV_PREFIXES)
+    }
+
+
+def _network(config: SandboxConfig) -> str:
+    if config.engine == "podman" and config.network == "bridge":
+        # Rootless networking without the default route back to the host.
+        return "pasta:--map-guest-addr,none"
+    return config.network
+
+
+def _blank_file(workspace: Path) -> Path:
+    """An empty regular file to mount over secrets (git rejects ``/dev/null``)."""
+    path = ensure_protected_dir(workspace) / ".sealed"
+    if not path.exists():
+        path.touch()
+    return path
+
+
+def _seal_args(config: SandboxConfig, workspace: Path) -> list[str]:
+    """Mounts that hide secrets and freeze config inside the writable workspace.
+
+    The sandbox runs as the user that owns these files, so file modes do not
+    protect them. A mounted-over file can be neither read, replaced nor removed.
+    """
+    mount = config.workspace_mount.rstrip("/")
+    args: list[str] = []
+
+    def target(path: Path) -> str | None:
+        # Resolve the directory only: a symlinked file is sealed at its own name.
+        real = path.parent.resolve() / path.name
+        try:
+            return f"{mount}/{real.relative_to(workspace).as_posix()}"
+        except ValueError:
+            return None
+
+    hidden = [*config.env_files, *(workspace / p for p in config.hidden_paths)]
+    sealed: set[str] = set()
+    for path in hidden:
+        inside = target(path) if path.is_file() else None
+        # The same file can arrive under two spellings; engines refuse two
+        # mounts on one target.
+        if inside and inside not in sealed:
+            sealed.add(inside)
+            blank = _blank_file(workspace)
+            args += ["--mount", f"type=bind,source={blank},target={inside},readonly"]
+    config_file = config.config_file
+    if config_file and config_file.is_file() and (inside := target(config_file)):
+        args += ["--mount", f"type=bind,source={config_file},target={inside},readonly"]
+    return args
+
+
+def _container_base_args(
+    config: SandboxConfig, workspace: Path, name: str
+) -> list[str]:
+    """Everything up to resource limits, shared by workers and sandboxed git."""
+    mount = config.workspace_mount
+    protected = ensure_protected_dir(workspace)
+    args = [
+        config.engine,
+        "run",
+        "--rm",
+        "-i",
+        "--name",
+        name,
+        "--workdir",
+        mount,
+        "--mount",
+        f"type=bind,source={workspace},target={mount}",
+        "--mount",
+        f"type=bind,source={protected},target={mount}/protected,readonly",
+        *_seal_args(config, workspace),
+        "--label",
+        "ouro.sandbox=true",
+        "-e",
+        f"WORKSPACE_ROOT={mount}",
+        "-e",
+        "PYTHONUNBUFFERED=1",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "GIT_TERMINAL_PROMPT=0",
+    ]
+    if config.no_new_privileges:
+        args += ["--security-opt", "no-new-privileges"]
+    if config.drop_capabilities:
+        args += ["--cap-drop", "ALL"]
+    user = config.user
+    if config.engine == "podman":
+        # Only the agent's own uid exists in the container, as "root" without
+        # capabilities. That needs no setuid helper and no subordinate uids, so
+        # the agent can run with NoNewPrivileges. Resource limits come from the
+        # agent's systemd unit.
+        args += ["--pull", "never", "--cgroups", "disabled"]
+        user = user or "0:0"
+    if user is None and hasattr(os, "getuid") and hasattr(os, "getgid"):
+        user = f"{os.getuid()}:{os.getgid()}"
+    if user:
+        args += ["--user", user]
+    return args
+
+
+def run_sandboxed_git(
+    config: SandboxConfig, workspace: Path, *git_args: str, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    """Run git on the workspace in a one-shot container with no network or secrets.
+
+    The sandbox controls the repository's config, hooks and filters, and git
+    executes commands named there. Running git on the host would run them as
+    the agent's user, outside the sandbox.
+    """
+    workspace = workspace.resolve()
+    name = _docker_name(f"ouro-git-{workspace.name}-{uuid.uuid4().hex[:8]}")
+    args = [
+        *_container_base_args(config, workspace, name),
+        "--network",
+        "none",
+        config.image,
+        "git",
+        *git_args,
+    ]
+    return subprocess.run(
+        args,
+        check=check,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=config.timeout_seconds,
+        env=_engine_env(config),
+    )
+
+
 class DockerSandboxSession:
     """A persistent Python worker running inside a Docker container."""
 
@@ -430,7 +574,9 @@ class DockerSandboxSession:
 
         try:
             subprocess.run(
-                ["docker", "rm", "-f", container_name],
+                [self.config.engine, "rm", "-f", container_name],
+                stdin=subprocess.DEVNULL,
+                env=_engine_env(self.config),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=False,
@@ -462,9 +608,12 @@ class DockerSandboxSession:
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
+                env=_engine_env(self.config),
             )
         except FileNotFoundError as exc:
-            raise RuntimeError("Docker executable not found for sandbox mode") from exc
+            raise RuntimeError(
+                f"{self.config.engine} executable not found for sandbox mode"
+            ) from exc
 
         assert self._process.stdout is not None
         assert self._process.stderr is not None
@@ -481,23 +630,8 @@ class DockerSandboxSession:
         self._wait_until_ready()
 
     def _docker_run_args(self) -> list[str]:
-        mount = self.config.workspace_mount
-        protected = ensure_protected_dir(self.workspace)
         args = [
-            "docker",
-            "run",
-            "--rm",
-            "-i",
-            "--name",
-            self.container_name,
-            "--workdir",
-            mount,
-            "--mount",
-            f"type=bind,source={self.workspace},target={mount}",
-            "--mount",
-            f"type=bind,source={protected},target={mount}/protected,readonly",
-            "--label",
-            "ouro.sandbox=true",
+            *_container_base_args(self.config, self.workspace, self.container_name),
             "--label",
             f"ouro.agent={self.agent_name}",
             "--label",
@@ -505,31 +639,15 @@ class DockerSandboxSession:
             "--label",
             f"ouro.workspace={self.workspace}",
             "--network",
-            self.config.network,
-            "-e",
-            f"WORKSPACE_ROOT={mount}",
-            "-e",
-            "PYTHONUNBUFFERED=1",
-            "-e",
-            "HOME=/tmp",
-            "-e",
-            "GIT_TERMINAL_PROMPT=0",
+            _network(self.config),
         ]
-        if self.config.no_new_privileges:
-            args += ["--security-opt", "no-new-privileges"]
-        if self.config.drop_capabilities:
-            args += ["--cap-drop", "ALL"]
-        if self.config.memory:
-            args += ["--memory", self.config.memory]
-        if self.config.cpus is not None:
-            args += ["--cpus", str(self.config.cpus)]
-        if self.config.pids_limit is not None:
-            args += ["--pids-limit", str(self.config.pids_limit)]
-        user = self.config.user
-        if user is None and hasattr(os, "getuid") and hasattr(os, "getgid"):
-            user = f"{os.getuid()}:{os.getgid()}"
-        if user:
-            args += ["--user", user]
+        if self.config.engine != "podman":
+            if self.config.memory:
+                args += ["--memory", self.config.memory]
+            if self.config.cpus is not None:
+                args += ["--cpus", str(self.config.cpus)]
+            if self.config.pids_limit is not None:
+                args += ["--pids-limit", str(self.config.pids_limit)]
         for name in self.config.env_allowlist:
             if name in os.environ:
                 args += ["-e", name]
