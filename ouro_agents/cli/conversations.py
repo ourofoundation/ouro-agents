@@ -5,6 +5,8 @@ from typing import Any
 
 from ouro.resources.conversations import Messages
 
+from ..utils.conversation import message_row
+
 
 @dataclass(frozen=True)
 class ConversationSummary:
@@ -83,7 +85,10 @@ def retrieve_conversation(user_client, conversation_id: str):
 
 
 def list_messages(user_client, conversation_id: str, *, limit: int = 100) -> list[dict]:
-    return list(Messages(user_client).list(conversation_id, limit=limit) or [])
+    return [
+        message_row(message)
+        for message in Messages(user_client).list(conversation_id, limit=limit) or []
+    ]
 
 
 def send_user_message(

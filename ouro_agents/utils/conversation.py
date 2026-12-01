@@ -6,8 +6,9 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
 
+from pydantic import BaseModel
 from smolagents import ActionStep
 from smolagents.monitoring import Timing
 
@@ -215,6 +216,17 @@ def extract_run_steps(inner_agent, *, max_observation_chars: int = 0):
     return steps
 
 
+def message_row(message: Any) -> Any:
+    """A message as the plain row the backend sent.
+
+    ouro-py returns models. Reading them field by field is a trap: the content is
+    under ``data``, and ``.json`` is a pydantic method. Dicts pass through.
+    """
+    if isinstance(message, BaseModel):
+        return message.model_dump(mode="json", by_alias=True, exclude_unset=True)
+    return message
+
+
 def _message_attr(message: dict[str, Any], name: str, default: Any = None) -> Any:
     return message.get(name, default)
 
@@ -286,7 +298,7 @@ def _agent_reply_from_group(group: list[dict[str, Any]]) -> Optional[dict[str, A
 
 
 def messages_to_turns(
-    messages: list[dict[str, Any]],
+    messages: Iterable[Any],
     *,
     agent_user_id: Optional[str] = None,
     exclude_turn_ids: Optional[set[str]] = None,
@@ -297,7 +309,7 @@ def messages_to_turns(
     grouped: dict[str, list[dict[str, Any]]] = {}
     group_order: list[str] = []
 
-    for message in messages:
+    for message in map(message_row, messages):
         turn_id = str(_message_attr(message, "turn_id") or _message_attr(message, "id", ""))
         if not turn_id or turn_id in excluded:
             continue

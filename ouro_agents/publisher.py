@@ -5,6 +5,9 @@ from functools import cached_property
 from typing import Iterator, Optional
 
 from ouro import Ouro
+from ouro.models import Message
+
+from .utils.conversation import message_row
 
 log = logging.getLogger(__name__)
 
@@ -191,7 +194,7 @@ class OuroReplyPublisher:
         *,
         conversation_id: Optional[str],
         message_id: str,
-        message: Optional[dict] = None,
+        message: Optional[dict | Message] = None,
     ) -> None:
         if not conversation_id:
             return
@@ -200,7 +203,7 @@ class OuroReplyPublisher:
             self.client.websocket.emit_llm_response_end,
             conversation_id=conversation_id,
             message_id=message_id,
-            message=message,
+            message=message_row(message),
         )
 
     def emit_reasoning(
