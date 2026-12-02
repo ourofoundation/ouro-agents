@@ -93,6 +93,11 @@ class ModelTierSpec(BaseModel):
     # (notably Kimi) from reserving huge default output budgets that trip
     # OpenRouter credit checks (HTTP 402).
     max_completion_tokens: Optional[int] = None
+    # The model's context window in tokens. When set, a run folds older steps
+    # once the provider-reported prompt reaches ``observations.compact_fraction``
+    # of it. Unset means the window is unknown: nothing is folded on tokens and
+    # a provider "prompt too long" error triggers one fold-and-retry instead.
+    context_tokens: Optional[int] = Field(default=None, ge=8_000)
 
 
 class ModelTiersConfig(BaseModel):
@@ -338,8 +343,13 @@ class ObservationPolicyConfig(BaseModel):
 
     Results over ``max_inline_chars`` are written to
     ``scratch/tool-outputs/<run_id>/`` and replaced with a head/tail stub before
-    they enter agent memory. Older steps are rewritten only on a rare one-shot
-    compact when cumulative observation chars cross ``run_compact_ceiling``.
+    they enter agent memory. Older steps are rewritten only on a rare fold:
+    when the prompt reaches ``compact_fraction`` of the model's declared
+    ``context_tokens``, when the provider rejects the prompt as too long, or —
+    for models without prompt caching — when cumulative observation chars
+    cross ``run_compact_ceiling``. With prompt caching a fold rewrites the
+    whole cached prefix at the cache-write price, so the char ceiling is not
+    applied there.
 
     ``exempt_tools`` never spill — use for tools whose payload *is* the context
     the agent asked for (skill bodies via ``load_skill``).
@@ -352,6 +362,7 @@ class ObservationPolicyConfig(BaseModel):
     run_compact_ceiling: int = Field(default=160_000, ge=1_000)
     keep_recent_steps: int = Field(default=3, ge=1, le=20)
     excerpt_chars: int = Field(default=1_200, ge=100)
+    compact_fraction: float = Field(default=0.8, ge=0.2, le=0.98)
     exempt_tools: List[str] = Field(default_factory=lambda: ["load_skill"])
 
 

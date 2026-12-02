@@ -158,6 +158,57 @@ def _standing_hygiene(agent) -> dict[str, Any]:
     }
 
 
+# Friction rows shown in full in the prompt. The backlog can run to hundreds of
+# entries (423 on hermes after six weeks of failed dreams, 300k chars — 86% of
+# that dream's prompt), so the prompt carries counts plus the newest rows and
+# the agent pages the rest with ``list_friction``.
+_FRICTION_RECENT_LIMIT = 20
+_FRICTION_EVIDENCE_CHARS = 300
+
+
+def friction_row(item: Any, *, evidence_chars: int = _FRICTION_EVIDENCE_CHARS) -> dict[str, Any]:
+    """Compact view of one friction entry for prompts and tool results."""
+    data = item.model_dump(mode="json") if hasattr(item, "model_dump") else dict(item)
+    evidence = " ".join(str(data.get("evidence") or "").split())
+    if len(evidence) > evidence_chars:
+        evidence = evidence[: evidence_chars - 1].rstrip() + "…"
+    row = {
+        "id": data.get("id"),
+        "kind": data.get("kind"),
+        "ts": data.get("ts"),
+        "evidence": evidence,
+    }
+    for key in ("skill", "severity", "run_id", "mode"):
+        if data.get(key):
+            row[key] = data[key]
+    return row
+
+
+def friction_digest(entries: list[Any]) -> dict[str, Any]:
+    """Bounded summary of the pending friction queue for the dream prompt."""
+    rows = [friction_row(item) for item in entries]
+    rows.sort(key=lambda row: str(row.get("ts") or ""))
+    by_kind = Counter(str(row.get("kind") or "unknown") for row in rows)
+    by_skill = Counter(str(row["skill"]) for row in rows if row.get("skill"))
+    digest: dict[str, Any] = {
+        "pending": len(rows),
+        "by_kind": dict(by_kind.most_common()),
+        "by_skill": dict(by_skill.most_common(10)),
+        "recent": rows[-_FRICTION_RECENT_LIMIT:],
+    }
+    if rows:
+        digest["oldest"] = rows[0].get("ts")
+        digest["newest"] = rows[-1].get("ts")
+    if len(rows) > _FRICTION_RECENT_LIMIT:
+        digest["guidance"] = (
+            f"Only the newest {_FRICTION_RECENT_LIMIT} of {len(rows)} pending "
+            "entries are shown. Page the rest with `list_friction` (filter by "
+            "kind or skill, then offset). Work the largest groups first, and "
+            "resolve entries in batches by id once a group is handled."
+        )
+    return digest
+
+
 def build_dream_context(agent, friction_queue) -> dict[str, Any]:
     """Assemble the bounded evidence window supplied to the dream agent."""
     workspace = Path(agent.config.agent.workspace)
@@ -166,12 +217,9 @@ def build_dream_context(agent, friction_queue) -> dict[str, Any]:
     since = dream_window_start(status)
     runs, counts = _run_window(agent, since)
     try:
-        friction = [
-            item.model_dump(mode="json") if hasattr(item, "model_dump") else item
-            for item in friction_queue.pending()
-        ]
+        friction = friction_digest(list(friction_queue.pending()))
     except Exception:
-        friction = []
+        friction = friction_digest([])
     try:
         from ..modes.outcomes import build_outcome_evidence_context
 
@@ -313,6 +361,15 @@ def run_dream(agent, *, dry_run: bool = False, mode: str = "manual") -> dict[str
         friction_queue=friction_queue,
         dry_run=effective_dry_run,
         max_changes=cfg.max_changes,
+        # Leave headroom under the spill limit so a full-size read stays inline.
+        max_read_chars=int(
+            getattr(
+                getattr(agent.config, "observations", None),
+                "max_inline_chars",
+                20_000,
+            )
+            * 0.8
+        ),
     )
     task = (
         "Review and improve your own operating system using the evidence below. "
@@ -357,6 +414,16 @@ def run_dream(agent, *, dry_run: bool = False, mode: str = "manual") -> dict[str
         logger.exception("Agentic dream failed")
 
     if not tool_state.report_path:
+        if not error:
+            # Smolagents returns normally when the step budget runs out, so a
+            # missing report is the only sign the review did not finish. Record
+            # it as a failure: the evidence window then stays open for the
+            # next dream instead of skipping runs nobody reviewed.
+            error = (
+                "DreamIncomplete: the run ended without calling "
+                "write_dream_report (step budget exhausted or early stop)"
+            )
+            logger.warning("Agentic dream incomplete: no report written")
         tool_state.report_path = _write_fallback_report(
             workspace, run_id, effective_dry_run, result or error
         )

@@ -158,8 +158,9 @@ Large tool results (including shell output) are also governed by the top-level
 and system prompt advertise that inline limit so follow-up reads can stay under
 it (`head`/`tail`, bounded `sed`/`rg`) instead of re-`cat`ting the whole file.
 Some tools are exempt (default: `load_skill`) because their payload *is* the
-context the agent requested. History stays append-only until a rare one-shot
-compact at `run_compact_ceiling` so prompt cache stays stable. See
+context the agent requested. History stays append-only so the prompt cache
+stays stable; older steps are folded only when the prompt nears the model's
+context window or the provider rejects it as too long. See
 [configuration.md](configuration.md#observations).
 
 ## MCP tools

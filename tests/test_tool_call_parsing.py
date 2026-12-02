@@ -1089,6 +1089,7 @@ class TestRunObservationCompaction(unittest.TestCase):
                 fake
             )
         )
+        fake._fold_old_steps = SanitizedToolCallingAgent._fold_old_steps.__get__(fake)
         return fake
 
     def test_one_shot_folds_oldest_when_over_ceiling(self):

@@ -35,6 +35,9 @@ class DreamToolState:
     report_markdown: str = ""
     expectations: list[str] = field(default_factory=list)
     decay_candidates: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Char ranges of each document this run has actually been shown, keyed by
+    # workspace-relative path. A whole-file replacement needs full coverage.
+    doc_coverage: dict[str, list[tuple[int, int]]] = field(default_factory=dict)
 
 
 def _safe_workspace_path(workspace: Path, raw: str) -> Path:
@@ -65,6 +68,24 @@ def _declares_load_always(content: str) -> bool:
     )
 
 
+def _merge_range(
+    ranges: list[tuple[int, int]], start: int, end: int
+) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for low, high in sorted([*ranges, (start, end)]):
+        if merged and low <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], high))
+        else:
+            merged.append((low, high))
+    return merged
+
+
+def _covers(ranges: list[tuple[int, int]], total: int) -> bool:
+    return total == 0 or (
+        len(ranges) == 1 and ranges[0][0] == 0 and ranges[0][1] >= total
+    )
+
+
 def _record_change(
     state: DreamToolState,
     *,
@@ -90,6 +111,7 @@ def make_dream_tools(
     friction_queue,
     dry_run: bool,
     max_changes: int,
+    max_read_chars: int = 16_000,
 ) -> tuple[list, DreamToolState]:
     """Build the dream-only tool surface and its mutable audit state."""
     workspace = workspace.resolve()
@@ -105,14 +127,39 @@ def make_dream_tools(
         """Return the evidence window assembled for this dream run."""
         return _json(state.context)
 
+    max_read_chars = max(500, int(max_read_chars))
+
+    def _doc_key(target: Path) -> str:
+        return target.relative_to(workspace).as_posix()
+
     @tool
-    def read_workspace_doc(path: str) -> str:
-        """Read a workspace document by relative path.
+    def read_workspace_doc(path: str, offset: int = 0, limit: int = 0) -> str:
+        """Read a workspace document by relative path, in bounded pieces.
+
+        A document that fits in one read comes back verbatim. A larger one
+        comes back one range at a time with a header naming the range, the
+        total size, and the next offset to continue from.
 
         Args:
             path: Relative path such as NOTES.md or skills/lessons-example.md.
+            offset: Character offset to start from (default 0).
+            limit: Characters to return; 0 means the largest allowed read.
         """
-        return _safe_workspace_path(workspace, path).read_text()
+        target = _safe_workspace_path(workspace, path)
+        text = target.read_text()
+        total = len(text)
+        start = max(0, min(int(offset or 0), total))
+        size = int(limit or 0)
+        size = max_read_chars if size <= 0 else min(size, max_read_chars)
+        end = min(total, start + size)
+        key = _doc_key(target)
+        state.doc_coverage[key] = _merge_range(
+            state.doc_coverage.get(key, []), start, end
+        )
+        if start == 0 and end == total:
+            return text
+        more = f"continue with offset={end}" if end < total else "end of document"
+        return f"[{path}: chars {start}-{end} of {total}; {more}]\n{text[start:end]}"
 
     @tool
     def write_workspace_doc(path: str, content: str, why: str) -> str:
@@ -131,12 +178,73 @@ def make_dream_tools(
                 "Dream write tier: skills with `load: always` are proposal-only. "
                 "Use `propose_change`."
             )
+        key = _doc_key(target)
+        if target.is_file():
+            existing_chars = len(target.read_text())
+            if not _covers(state.doc_coverage.get(key, []), existing_chars):
+                raise PermissionError(
+                    f"{path} has {existing_chars:,} chars and this run has not "
+                    "read all of it, so replacing it could drop content. Read "
+                    "the rest with `read_workspace_doc` (offset/limit), or "
+                    "change just the relevant passage with `edit_workspace_doc`."
+                )
         _record_change(state, path=path, kind="write", why=why)
         if state.dry_run:
             return _json({"status": "planned", "path": path, "chars": len(content)})
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content)
+        state.doc_coverage[key] = [(0, len(content))]
         return _json({"status": "written", "path": path, "chars": len(content)})
+
+    @tool
+    def edit_workspace_doc(path: str, old_text: str, new_text: str, why: str) -> str:
+        """Replace one exact passage in an allowed self-improvement document.
+
+        Prefer this over `write_workspace_doc` for existing documents: the rest
+        of the file is left untouched.
+
+        Args:
+            path: Relative path in the dream writable tier.
+            old_text: Exact text to replace; it must occur exactly once.
+            new_text: Replacement text.
+            why: Evidence-backed reason for the change.
+        """
+        target = check_workspace_write(
+            _safe_workspace_path(workspace, path), workspace, is_dir=False
+        )
+        if not target.is_file():
+            return _json({"status": "error", "error": f"{path} does not exist"})
+        if not old_text:
+            return _json({"status": "error", "error": "old_text is empty"})
+        current = target.read_text()
+        count = current.count(old_text)
+        if count != 1:
+            return _json(
+                {
+                    "status": "error",
+                    "error": (
+                        f"old_text occurs {count} times in {path}; it must "
+                        "occur exactly once. Quote a longer or exact passage."
+                    ),
+                }
+            )
+        updated = current.replace(old_text, new_text, 1)
+        if path.startswith("skills/") and _declares_load_always(updated):
+            raise PermissionError(
+                "Dream write tier: skills with `load: always` are proposal-only. "
+                "Use `propose_change`."
+            )
+        _record_change(state, path=path, kind="edit", why=why)
+        if state.dry_run:
+            return _json({"status": "planned", "path": path, "chars": len(updated)})
+        target.write_text(updated)
+        key = _doc_key(target)
+        if _covers(state.doc_coverage.get(key, []), len(current)):
+            state.doc_coverage[key] = [(0, len(updated))]
+        else:
+            # Offsets after the edit have shifted; partial coverage is void.
+            state.doc_coverage.pop(key, None)
+        return _json({"status": "edited", "path": path, "chars": len(updated)})
 
     @tool
     def append_workspace_doc(path: str, text: str, why: str) -> str:
@@ -196,12 +304,29 @@ def make_dream_tools(
         return _json({"status": "proposed", **proposal})
 
     @tool
-    def list_friction(status: str = "pending") -> str:
-        """List process-friction observations awaiting dream review.
+    def list_friction(
+        status: str = "pending",
+        kind: str = "",
+        skill: str = "",
+        limit: int = 30,
+        offset: int = 0,
+    ) -> str:
+        """Page through process-friction observations awaiting dream review.
+
+        Rows are compact (evidence is trimmed) and ordered oldest first. The
+        result reports group counts for the current filter and the next offset.
 
         Args:
             status: Queue status to list, normally pending.
+            kind: Only this friction kind, e.g. tool_failure or wasted_steps.
+            skill: Only entries recorded against this skill.
+            limit: Rows per page, at most 40.
+            offset: Rows to skip, for paging.
         """
+        from collections import Counter
+
+        from ..memory.agentic_dream import friction_row
+
         try:
             entries = (
                 friction_queue.pending()
@@ -212,11 +337,26 @@ def make_dream_tools(
             entries = friction_queue.pending()
         except Exception as exc:
             return _json({"status": "error", "error": str(exc)})
-        entries = [
-            item.model_dump(mode="json") if hasattr(item, "model_dump") else item
-            for item in entries
-        ]
-        return _json({"status": status, "count": len(entries), "entries": entries})
+        rows = [friction_row(item, evidence_chars=240) for item in entries]
+        if kind:
+            rows = [row for row in rows if str(row.get("kind")) == kind]
+        if skill:
+            rows = [row for row in rows if str(row.get("skill") or "") == skill]
+        total = len(rows)
+        start = max(0, int(offset or 0))
+        size = max(1, min(int(limit or 30), 40))
+        page = rows[start : start + size]
+        end = start + len(page)
+        return _json(
+            {
+                "status": status,
+                "count": total,
+                "by_kind": dict(Counter(str(r.get("kind")) for r in rows).most_common()),
+                "offset": start,
+                "next_offset": end if end < total else None,
+                "entries": page,
+            }
+        )
 
     @tool
     def resolve_friction(ids: list[str], disposition: str, note: str) -> str:
@@ -403,6 +543,7 @@ def make_dream_tools(
         dream_context,
         read_workspace_doc,
         write_workspace_doc,
+        edit_workspace_doc,
         append_workspace_doc,
         propose_change,
         list_friction,

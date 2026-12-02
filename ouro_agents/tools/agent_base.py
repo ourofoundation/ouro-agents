@@ -11,6 +11,7 @@ from typing import Callable, Optional
 
 from smolagents import ActionStep, ToolCallingAgent
 from smolagents.memory import TaskStep
+from smolagents.utils import AgentGenerationError
 from smolagents.models import (
     ChatMessage,
     ChatMessageToolCall,
@@ -22,6 +23,7 @@ from smolagents.models import (
 from .. import smolagents_patches as _smolagents_patches  # noqa: F401
 from ..cancellation import RunCancellationToken
 from ..display import get_display
+from ..provider_errors import is_context_overflow_error
 from ..provider_reasoning import (
     attach_stream_reasoning_fields,
     copy_reasoning_fields,
@@ -33,6 +35,7 @@ from .observation_policy import (
     RUN_COMPACT_MARKER,
     enforce_step_budget,
     fold_observation_excerpt,
+    fold_tool_call_arguments,
     is_exempt_tool,
     maybe_spill_and_stub,
 )
@@ -1017,6 +1020,21 @@ def _copy_step_reasoning_to_messages(memory_step, messages: list[ChatMessage]) -
             copy_reasoning_fields(source, message)
 
 
+def _latest_context_tokens(model, last_step) -> int:
+    """Provider-reported size of the latest prompt plus its reply, in tokens.
+
+    The step's own usage is preferred; the model's tracker is a fallback for
+    providers that only report usage out of band.
+    """
+    usage = getattr(last_step, "token_usage", None)
+    step_input = int(getattr(usage, "input_tokens", 0) or 0)
+    if step_input:
+        # The reply (reasoning included) is replayed on the next step.
+        return step_input + int(getattr(usage, "output_tokens", 0) or 0)
+    tracker = getattr(model, "tracker", None)
+    return int(getattr(tracker, "current_context_tokens", 0) or 0)
+
+
 class SanitizedToolCallingAgent(ToolCallingAgent):
     """ToolCallingAgent with automatic null cleanup and tool-call fallbacks.
 
@@ -1060,6 +1078,7 @@ class SanitizedToolCallingAgent(ToolCallingAgent):
         self._observation_compact_done = False
         configured_max_steps = kwargs.get("max_steps")
         self._plain_task_messages = bool(kwargs.pop("plain_task_messages", False))
+        self._closing_tool: Optional[str] = kwargs.pop("closing_tool", None) or None
         super().__init__(*args, **kwargs)
         self._step_budget_max_steps = configured_max_steps or getattr(
             self, "max_steps", None
@@ -1122,9 +1141,29 @@ class SanitizedToolCallingAgent(ToolCallingAgent):
 
     def _step_stream(self, memory_step: ActionStep):
         self._raise_if_cancelled()
-        for output in super()._step_stream(memory_step):
-            self._raise_if_cancelled()
-            yield output
+        try:
+            for output in super()._step_stream(memory_step):
+                self._raise_if_cancelled()
+                yield output
+        except AgentGenerationError as exc:
+            # A "prompt too long" rejection happens before any output streams,
+            # so the step can be replayed. Fold everything but the latest step
+            # and retry once; if nothing was left to fold, the error stands.
+            if not is_context_overflow_error(exc):
+                raise
+            folded = self._fold_old_steps(keep_recent_steps=1, fold_arguments=True)
+            if not folded:
+                raise
+            self._observation_compact_done = True
+            self._compact_awaiting_baseline = True
+            logger.warning(
+                "Provider rejected the prompt as too long; folded %d old step "
+                "item(s) and retrying the step once",
+                folded,
+            )
+            for output in super()._step_stream(memory_step):
+                self._raise_if_cancelled()
+                yield output
         self._attach_stream_reasoning(memory_step)
         self._track_reasoning_only_step(memory_step)
         self._inject_nudge_observation(memory_step)
@@ -1149,15 +1188,58 @@ class SanitizedToolCallingAgent(ToolCallingAgent):
         attach_stream_reasoning_fields(message, fields)
 
     def _maybe_one_shot_compact_observations(self) -> None:
-        """One-shot fold of old observations when cumulative size crosses a ceiling.
+        """Fold old steps when the run is about to outgrow the model's window.
 
-        History stays append-only until this fires so prompt cache remains stable.
-        Crossing the ceiling rewrites older steps once (accept one cache break),
-        then append-only resumes until another material overrun.
+        History stays append-only until this fires so the prompt cache stays
+        stable. Three triggers, in order:
+
+        - Tokens: the provider-reported prompt reached ``compact_fraction`` of
+          the model's declared ``context_tokens``. Folds observations and
+          oversized tool-call arguments.
+        - Chars: cumulative observation chars crossed ``run_compact_ceiling``.
+          Skipped for prompt-cached models, where a fold rewrites the whole
+          prefix at the cache-write price (25x a cache read on Anthropic) and
+          takes dozens of steps to pay back.
+        - A provider "prompt too long" error, handled in ``_step_stream``.
         """
         policy = self._observation_policy
         action_steps = [s for s in self.memory.steps if isinstance(s, ActionStep)]
         if len(action_steps) <= policy.keep_recent_steps:
+            return
+
+        model = getattr(self, "model", None)
+        window = int(getattr(model, "context_tokens", 0) or 0)
+        used = _latest_context_tokens(model, action_steps[-1])
+        if window and used:
+            awaiting = getattr(self, "_compact_awaiting_baseline", False)
+            if awaiting:
+                # First reading after a fold: fold again only once the prompt
+                # has grown materially past it, so a prompt that cannot get
+                # under the threshold does not rewrite the prefix every step.
+                self._compact_awaiting_baseline = False
+                self._compact_token_floor = used + int(window * 0.05)
+            threshold = max(
+                int(window * policy.compact_fraction),
+                int(getattr(self, "_compact_token_floor", 0) or 0),
+            )
+            if used >= threshold:
+                folded = self._fold_old_steps(
+                    keep_recent_steps=policy.keep_recent_steps,
+                    fold_arguments=True,
+                )
+                self._observation_compact_done = True
+                if folded:
+                    self._compact_awaiting_baseline = True
+                    logger.info(
+                        "Context at %d of %d tokens: folded %d old step item(s) "
+                        "(cache prefix rewritten once)",
+                        used,
+                        window,
+                        folded,
+                    )
+                return
+
+        if getattr(model, "prompt_cached", False):
             return
 
         total = sum(len(s.observations or "") for s in action_steps)
@@ -1168,21 +1250,10 @@ class SanitizedToolCallingAgent(ToolCallingAgent):
             # (avoids thrashing the cached prefix every step).
             return
 
-        folded = 0
-        for step in action_steps[: -policy.keep_recent_steps]:
-            observations = step.observations or ""
-            if (
-                len(observations) <= policy.excerpt_chars
-                or RUN_COMPACT_MARKER in observations
-            ):
-                continue
-            step.observations = fold_observation_excerpt(
-                observations,
-                excerpt_chars=policy.excerpt_chars,
-                max_inline_chars=policy.max_inline_chars,
-            )
-            folded += 1
-
+        folded = self._fold_old_steps(
+            keep_recent_steps=policy.keep_recent_steps,
+            fold_arguments=False,
+        )
         self._observation_compact_done = True
         if folded:
             new_total = sum(len(s.observations or "") for s in action_steps)
@@ -1193,6 +1264,32 @@ class SanitizedToolCallingAgent(ToolCallingAgent):
                 total,
                 new_total,
             )
+
+    def _fold_old_steps(self, *, keep_recent_steps: int, fold_arguments: bool) -> int:
+        """Fold observations (and optionally arguments) on all but recent steps."""
+        policy = self._observation_policy
+        action_steps = [s for s in self.memory.steps if isinstance(s, ActionStep)]
+        keep = max(0, int(keep_recent_steps))
+        old_steps = action_steps[:-keep] if keep else action_steps
+        folded = 0
+        for step in old_steps:
+            observations = step.observations or ""
+            if (
+                len(observations) > policy.excerpt_chars
+                and RUN_COMPACT_MARKER not in observations
+            ):
+                step.observations = fold_observation_excerpt(
+                    observations,
+                    excerpt_chars=policy.excerpt_chars,
+                    max_inline_chars=policy.max_inline_chars,
+                )
+                folded += 1
+            if fold_arguments:
+                folded += fold_tool_call_arguments(
+                    getattr(step, "tool_calls", None),
+                    excerpt_chars=policy.excerpt_chars,
+                )
+        return folded
 
     def _inject_nudge_observation(self, memory_step: ActionStep) -> None:
         """Surface a runtime nudge stashed by the patched parser.
@@ -1219,6 +1316,19 @@ class SanitizedToolCallingAgent(ToolCallingAgent):
             delattr(message, "_ouro_nudge_observation")
         except AttributeError:
             pass
+
+    def _pending_closing_tool(self) -> Optional[str]:
+        """Name of the required closing tool when no step has called it yet."""
+        closing_tool = getattr(self, "_closing_tool", None)
+        if not closing_tool:
+            return None
+        from ..utils.tool_observations import tool_call_name
+
+        for step in self.memory.steps:
+            for call in getattr(step, "tool_calls", None) or []:
+                if tool_call_name(call) == closing_tool:
+                    return None
+        return closing_tool
 
     def _inject_step_budget_observation(self, memory_step: ActionStep) -> None:
         """Tell the next inference how much of its step budget remains.
@@ -1248,7 +1358,27 @@ class SanitizedToolCallingAgent(ToolCallingAgent):
             if has_no_action
             else ""
         )
-        if remaining == 0:
+        closing_tool = self._pending_closing_tool()
+        if closing_tool and remaining >= 1:
+            # A run with a required closing tool must spend its last step on
+            # that call; the generic "finish with plain content" advice below
+            # would end the run without it.
+            silent_close = ""
+            if remaining == 1:
+                guidance = (
+                    f"You have not called `{closing_tool}` yet and only one "
+                    f"step remains. Call `{closing_tool}` now as the only tool "
+                    "call, covering what you reviewed and did so far; a run "
+                    "that ends without it is recorded as incomplete."
+                )
+            else:
+                guidance = (
+                    f"You have not called `{closing_tool}` yet. Stop exploring, "
+                    "finish only the change already in progress, and call "
+                    f"`{closing_tool}` within the next {remaining} steps; a run "
+                    "that ends without it is recorded as incomplete."
+                )
+        elif remaining == 0:
             guidance = (
                 "No work steps remain after this one. Emit your final assistant "
                 "content now (plain text / required JSON) "

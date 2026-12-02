@@ -99,6 +99,38 @@ def _is_rate_limit_error_one(exc: BaseException) -> bool:
     return False
 
 
+_CONTEXT_OVERFLOW_NEEDLES = (
+    "context length",
+    "context_length",
+    "context window",
+    "maximum context",
+    "prompt is too long",
+    "input is too long",
+    "input too long",
+    "too many input tokens",
+    "exceeds the maximum number of tokens",
+    "exceed the maximum number of tokens",
+    "maximum prompt length",
+    "reduce the length of the messages",
+)
+
+
+def is_context_overflow_error(exc: BaseException) -> bool:
+    """Return True when a provider rejected the request as too long.
+
+    These are 400s, not transient: resending the same prompt fails again, so
+    the caller has to shrink history before it retries. Rate limits phrased in
+    tokens ("tokens per minute") are excluded.
+    """
+    if is_rate_limit_error(exc):
+        return False
+    for current in _walk_exception_chain(exc):
+        text = str(current).lower()
+        if any(needle in text for needle in _CONTEXT_OVERFLOW_NEEDLES):
+            return True
+    return False
+
+
 def is_credit_error(exc: BaseException) -> bool:
     """Return True when *exc* looks like OpenRouter 402 / insufficient credits.
 

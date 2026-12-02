@@ -31,6 +31,11 @@ friction, working memory, the current and previous period logs, a workspace
 skill index, recent dream reports, and pending proposal paths. Detailed run
 traces remain available through `recall_runs` and `get_run_detail`.
 
+The friction queue enters the prompt as a digest: counts by kind and skill
+plus the newest entries. The dream pages the rest with `list_friction`
+(filter by kind or skill, then offset), so a long backlog does not fill the
+prompt.
+
 Inputs are bounded: run summaries and document excerpts are capped, and
 `dream.journal_lookback` controls how many prior reports are supplied. This
 keeps review focused without treating a summary as stronger evidence than the
@@ -72,10 +77,23 @@ Dream uses two configurable trust tiers:
 - `dream.proposal_only` must go through `propose_change`. The default is
   `SOUL.md` and skills whose frontmatter has `load: always`.
 
+Documents are read in bounded ranges (`read_workspace_doc` with `offset` and
+`limit`) and changed with `edit_workspace_doc`, which replaces one exact
+passage. `write_workspace_doc` replaces a whole file and is refused for an
+existing document the run has not read in full.
+
 Always-loaded skills remain proposal-only even when the broader `skills` tree
 is writable. Other workspace paths are outside the dream write tier.
 `dream.max_changes` is the change budget used by the review and report.
 Proposals are not applied automatically.
+
+## Incomplete dreams
+
+A dream must finish by calling `write_dream_report`. The step-budget warning
+reserves the last step for it. A run that ends without the report (step budget
+exhausted, or the model stopped early) is recorded as a failure: a fallback
+report is written, any applied changes stay in the post-dream snapshot, and
+the evidence window does not advance, so the next dream reviews the same runs.
 
 ## Journal, reports, and proposals
 

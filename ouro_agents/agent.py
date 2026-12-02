@@ -1273,7 +1273,7 @@ class OuroAgent:
         cache_cfg = self.config.prompt_caching
         explicit_cache = cache_cfg.enabled and self._supports_explicit_cache(model_id)
 
-        return TrackedOpenAIModel(
+        model = TrackedOpenAIModel(
             model_id=model_id,
             api_base="https://openrouter.ai/api/v1",
             api_key=os.getenv("OPENROUTER_API_KEY"),
@@ -1286,6 +1286,26 @@ class OuroAgent:
             },
             **model_kwargs,
         )
+        # Read by the agent loop's history fold (see agent_base): the declared
+        # window drives the token trigger, and a cached prefix makes folding
+        # expensive enough that the char ceiling is skipped.
+        model.context_tokens = self._context_tokens_for(model_id, effective_role)
+        model.prompt_cached = bool(
+            cache_cfg.enabled
+            and (explicit_cache or self._is_anthropic_model(model_id))
+        )
+        return model
+
+    def _context_tokens_for(self, model_id: str, role: str) -> int:
+        """Declared context window for *model_id*, or 0 when none is configured."""
+        tiers = self.config.models
+        if tiers is None:
+            return 0
+        candidates = [tier_spec_for_role(tiers, role), tiers.strong, tiers.mid, tiers.light]
+        for spec in candidates:
+            if spec is not None and spec.id == model_id and spec.context_tokens:
+                return int(spec.context_tokens)
+        return 0
 
     def _get_ouro_client(self):
         """Build or return a cached Ouro SDK client for runtime platform calls.
@@ -3597,6 +3617,7 @@ class OuroAgent:
             run_id=run_id,
             cancellation_token=token,
             plain_task_messages=profile.conversational,
+            closing_tool=profile.closing_tool,
             action_gate_mode=self.config.ask_controller.gate_mode,
             action_gate_observer=lambda tool_name, category: (
                 self._run_log.record_action_gate_observation(

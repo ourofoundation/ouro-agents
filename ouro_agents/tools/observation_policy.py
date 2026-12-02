@@ -42,6 +42,9 @@ class ObservationPolicy:
     keep_recent_steps: int = 3
     excerpt_chars: int = 3_000
     exempt_tools: tuple[str, ...] = DEFAULT_EXEMPT_TOOLS
+    # Share of the model's context window (when the model declares one) at
+    # which older steps are folded, measured on provider-reported tokens.
+    compact_fraction: float = 0.8
 
 
 def _normalize_exempt_tools(tools: Sequence[str] | None) -> tuple[str, ...]:
@@ -261,6 +264,37 @@ def fold_observation_excerpt(
     )
 
 
+ARGUMENT_FOLD_MARKER = "[argument folded to save context"
+
+
+def fold_tool_call_arguments(tool_calls, *, excerpt_chars: int) -> int:
+    """Trim oversized string arguments on an old step's tool calls, in place.
+
+    Whole-document writes and long reports are replayed as tool-call arguments
+    on every later step; once the call has run, its head is enough to remember
+    what was sent. Returns the number of arguments folded.
+    """
+    folded = 0
+    limit = max(200, int(excerpt_chars))
+    for call in tool_calls or []:
+        arguments = getattr(call, "arguments", None)
+        if not isinstance(arguments, dict):
+            continue
+        for key, value in list(arguments.items()):
+            if (
+                not isinstance(value, str)
+                or len(value) <= limit
+                or ARGUMENT_FOLD_MARKER in value
+            ):
+                continue
+            arguments[key] = (
+                f"{value[:limit]}\n{ARGUMENT_FOLD_MARKER}: "
+                f"{len(value):,} chars originally]"
+            )
+            folded += 1
+    return folded
+
+
 def enforce_step_budget(
     observations: str,
     *,
@@ -327,4 +361,5 @@ def to_observation_policy(config) -> ObservationPolicy:
         keep_recent_steps=int(config.keep_recent_steps),
         excerpt_chars=int(config.excerpt_chars),
         exempt_tools=exempt_tools,
+        compact_fraction=float(getattr(config, "compact_fraction", 0.8)),
     )

@@ -49,6 +49,10 @@ class ModeProfile(BaseModel):
     max_steps: int = 20
     preload_tools: list[str] = Field(default_factory=list)
 
+    # Tool the run must call before it ends (dream's report). The step-budget
+    # warning reserves the last step for it instead of asking for plain content.
+    closing_tool: Optional[str] = None
+
     # Tool access: when True, MCP tools are filtered to ``default_servers`` only
     restricted_servers: bool = False
     default_servers: list[str] = Field(default_factory=lambda: ["ouro"])
@@ -168,6 +172,7 @@ DREAM = ModeProfile(
     framing=DREAM_FRAMING,
     output_format=DREAM_OUTPUT,
     max_steps=40,
+    closing_tool="write_dream_report",
     restricted_servers=True,
     default_servers=["ouro"],
     allow_delegation=False,

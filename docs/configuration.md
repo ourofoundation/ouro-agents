@@ -236,14 +236,30 @@ need an explicit ceiling (for example to avoid a provider reserving a huge
 default). There are no role-level defaults — leave the field unset to let the
 model finish normally.
 
+Optional per-tier `context_tokens` declares the model's context window. When
+set, a run folds older steps once the prompt reaches
+`observations.compact_fraction` of it. Leave it unset if the window is not
+known: nothing is folded on tokens, and a provider "prompt too long" error
+triggers one fold-and-retry instead.
+
 ## `observations`
 
 Spill-and-cap policy for tool results in every mode (chat, heartbeat,
 autonomous, plan, subagents). Oversized outputs are written under
 `scratch/tool-outputs/<run_id>/` and replaced with a head/tail stub **before**
 they enter agent memory. History stays append-only for prompt-cache stability;
-older steps are rewritten only on a rare one-shot compact when cumulative
-observation size crosses `run_compact_ceiling`.
+older steps are rewritten only on a rare fold, which happens in three cases:
+
+- **Tokens.** The provider-reported prompt reaches `compact_fraction` of the
+  model's `context_tokens` (set per tier under `models`). This folds old
+  observations and oversized tool-call arguments.
+- **Provider rejection.** A "prompt too long" error folds everything but the
+  latest step and retries that step once. This is the safety net when no
+  `context_tokens` is configured.
+- **Characters.** Cumulative observation size crosses `run_compact_ceiling`.
+  This applies only to models without prompt caching. With caching, a fold
+  rewrites the whole cached prefix at the cache-write price, which costs more
+  than the steps it saves unless the run is near the window.
 
 ```json
 "observations": {
@@ -254,6 +270,7 @@ observation size crosses `run_compact_ceiling`.
   "run_compact_ceiling": 160000,
   "keep_recent_steps": 3,
   "excerpt_chars": 1200,
+  "compact_fraction": 0.8,
   "exempt_tools": ["load_skill"]
 }
 ```
@@ -264,9 +281,10 @@ observation size crosses `run_compact_ceiling`.
 | `head_chars` | int | `2500` | Leading chars kept in the stub. |
 | `tail_chars` | int | `1500` | Trailing chars kept in the stub (catches deploy success / exit codes). |
 | `max_step_chars` | int | `40000` | Cap after parallel tools concatenate into one step observation. |
-| `run_compact_ceiling` | int | `160000` | One-shot fold of older steps only above this cumulative size (one cache break). |
-| `keep_recent_steps` | int | `3` | Recent action steps left untouched on one-shot compact. |
-| `excerpt_chars` | int | `1200` | Remnant per compacted older step (spill paths are preserved). |
+| `run_compact_ceiling` | int | `160000` | Fold older steps above this cumulative observation size. Not applied to prompt-cached models. |
+| `keep_recent_steps` | int | `3` | Recent action steps left untouched by a fold. |
+| `excerpt_chars` | int | `1200` | Remnant per folded observation or tool-call argument (spill paths are preserved). |
+| `compact_fraction` | float | `0.8` | Share of the model's `context_tokens` at which older steps are folded. Ignored when the tier sets no `context_tokens`. |
 | `exempt_tools` | list[str] | `["load_skill"]` | Tool names whose results never spill — use for intentional context payloads (skill bodies). Pass `[]` to disable. |
 
 Sandbox `max_output_chars` stays high (default `50000`) so spill files still
