@@ -16,6 +16,7 @@ from ..tools.workspace_paths import protected_data
 from ..uuid_v7 import uuid7_str
 from .dream import (
     compact_memory_md,
+    dream_window_start,
     read_dream_status,
     run_refinement_phase,
     write_dream_status,
@@ -162,7 +163,7 @@ def build_dream_context(agent, friction_queue) -> dict[str, Any]:
     workspace = Path(agent.config.agent.workspace)
     cfg = agent.config.dream
     status = read_dream_status(workspace) or {}
-    since = status.get("last_dream_at") or status.get("completed_at")
+    since = dream_window_start(status)
     runs, counts = _run_window(agent, since)
     try:
         friction = [

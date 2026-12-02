@@ -757,17 +757,22 @@ def write_dream_status(
         if summary.get("failures")
     }
     completed_at = datetime.now(timezone.utc).isoformat()
-    status = {
-        "period": period,
-        "completed_at": completed_at,
-        "last_dream_at": completed_at,
-        "scopes_run": len(results_by_scope),
-        "scopes_with_failures": len(scope_failures),
-        "failures": scope_failures,
-    }
     from ..memory_lock import memory_write_lock
 
     with memory_write_lock():
+        # A failed dream reviewed nothing, so the window stays where the last
+        # good one left it and the next dream sees those runs too.
+        last_dream_at = completed_at
+        if scope_failures:
+            last_dream_at = dream_window_start(read_dream_status(workspace) or {})
+        status = {
+            "period": period,
+            "completed_at": completed_at,
+            "last_dream_at": last_dream_at,
+            "scopes_run": len(results_by_scope),
+            "scopes_with_failures": len(scope_failures),
+            "failures": scope_failures,
+        }
         path = _dream_status_path(workspace)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -775,6 +780,17 @@ def write_dream_status(
         except OSError as exc:
             logger.warning("Failed to write dream status: %s", exc)
     return status
+
+
+def dream_window_start(status: dict[str, Any]) -> str | None:
+    """When the next dream's evidence window opens: the last successful dream.
+
+    None means no dream has succeeded yet, so every run is new. Status files
+    written before ``last_dream_at`` existed fall back to ``completed_at``.
+    """
+    if "last_dream_at" in status:
+        return status["last_dream_at"]
+    return status.get("completed_at")
 
 
 def read_dream_status(workspace: Path) -> dict[str, Any] | None:

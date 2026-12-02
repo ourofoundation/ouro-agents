@@ -293,10 +293,9 @@ def has_sufficient_dream_activity(
     min_new_runs: int,
 ) -> tuple[bool, int]:
     """Check activity since the last completed dream recorded in status."""
-    from .memory.dream import read_dream_status
+    from .memory.dream import dream_window_start, read_dream_status
 
-    status = read_dream_status(workspace) or {}
-    since = status.get("last_dream_at") or status.get("completed_at")
+    since = dream_window_start(read_dream_status(workspace) or {})
     count = count_dream_activity_runs(store, since=since)
     return count >= min_new_runs, count
 

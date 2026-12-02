@@ -1204,8 +1204,12 @@ class OuroAgent:
         #     model, which should be free to finish with a plain content reply.
         #   - GPT-5.6+ via OpenRouter: same interleaved-thinking finish path;
         #     `required` prevents the plain-content terminal reply our modes use.
+        #   - Anthropic rejects ``tool_choice`` ``any``/``tool`` (what `required`
+        #     becomes) whenever extended thinking is on, on every provider
+        #     OpenRouter routes to. This broke every dream from 2026-10 onward.
         if (
-            model_id.startswith("minimax/")
+            self._is_anthropic_model(model_id)
+            or model_id.startswith("minimax/")
             or model_id.startswith("deepseek/")
             or model_id.startswith("qwen/")
             or model_id.startswith("z-ai/")

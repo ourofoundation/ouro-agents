@@ -14,6 +14,7 @@ from ouro_agents.memory.dream import (
     promote_log_entries,
     read_dream_status,
     run_refinement_phase,
+    dream_window_start,
     write_dream_status,
 )
 from ouro_agents.memory.naming import period_key, period_key_offset
@@ -314,3 +315,24 @@ def test_dream_status_surfaces_and_clears_failures(tmp_path: Path):
         {"shared": {"promoted": 1}},
     )
     assert dream_health_note(tmp_path) == ""
+
+
+def test_failed_dream_keeps_the_window_of_the_last_good_one(tmp_path: Path):
+    # No dream has succeeded yet: a failure leaves the window open from the start.
+    write_dream_status(tmp_path, "2026-11-27", {"dream": {"failures": ["400"]}})
+    assert read_dream_status(tmp_path)["last_dream_at"] is None
+    assert dream_window_start(read_dream_status(tmp_path)) is None
+
+    write_dream_status(tmp_path, "2026-11-28", {"dream": {}})
+    good = read_dream_status(tmp_path)
+    assert good["last_dream_at"] == good["completed_at"]
+
+    write_dream_status(tmp_path, "2026-11-29", {"dream": {"failures": ["400"]}})
+    failed = read_dream_status(tmp_path)
+    assert failed["completed_at"] != good["completed_at"]
+    assert dream_window_start(failed) == good["last_dream_at"]
+
+    # Status files from before last_dream_at existed.
+    assert dream_window_start({"completed_at": "2026-09-01T00:00:00+00:00"}) == (
+        "2026-09-01T00:00:00+00:00"
+    )
