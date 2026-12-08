@@ -206,6 +206,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
 
     await agent_instance.scheduler.start(agent_instance)
+    # Not awaited: startup shouldn't wait on Ouro
+    asyncio.create_task(agent_instance.scheduler.report_status())
     print_startup_summary(config, agent_instance.scheduler, platform=platform)
 
     try:

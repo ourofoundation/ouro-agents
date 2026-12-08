@@ -212,6 +212,39 @@ def whoami() -> None:
 
 
 @cli.command()
+def claim(
+    code: str = typer.Argument(
+        ..., help="The code from Add agent on https://ouro.foundation/agents."
+    ),
+) -> None:
+    """Give this agent an owner on Ouro, who can then manage it.
+
+    The owner makes the code signed in to Ouro. Redeeming it with the agent's
+    own API key proves they control the agent. A code works once.
+    """
+    try:
+        client = get_agent_client()
+        response = client.client.post("/agents/claim", json={"code": code.strip()})
+        body = response.json()
+    except Exception as exc:
+        typer.echo(f"Claim failed: {exc}")
+        raise typer.Exit(1)
+
+    error = body.get("error") if isinstance(body, dict) else None
+    if not response.is_success or error:
+        message = error.get("message") if isinstance(error, dict) else error
+        typer.echo(f"Claim failed: {message or response.status_code}")
+        raise typer.Exit(1)
+
+    owner = (body.get("data") or {}).get("owner") or {}
+    if owner.get("type") == "organization":
+        name = owner.get("display_name") or owner.get("name") or "an organization"
+    else:
+        name = f"@{owner['username']}" if owner.get("username") else "your account"
+    typer.echo(f"This agent is now operated by {name}.")
+
+
+@cli.command()
 def serve(ctx: typer.Context) -> None:
     """Start the FastAPI server."""
     start_server(_state(ctx).config_path)

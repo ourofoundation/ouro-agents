@@ -26,6 +26,7 @@ from ouro.models import Quest
 
 from ..config import HeartbeatConfig
 from ..constants import parse_interval_seconds, parse_json_from_llm
+from ..instructions import managed_text
 from ..memory.focus import FOCUS_MEMORY_QUERIES, build_focus_memory_context
 from ..tool_preloads import HEARTBEAT_INBOX, HEARTBEAT_NOTIFICATIONS, merge_preloads
 from .framing import heartbeat_framing_for_kind
@@ -242,7 +243,15 @@ def format_active_period_status(config: HeartbeatConfig) -> str:
 def _load_playbook(
     agent: "OuroAgent", heartbeat_doc_store, doc_name: str = "HEARTBEAT"
 ) -> str | None:
-    """Load a playbook doc: team doc store → global doc store → local file."""
+    """Load a playbook doc.
+
+    A heartbeat the agent's controllers keep on Ouro wins. Otherwise: team doc
+    store → global doc store → local file.
+    """
+    if doc_name == "HEARTBEAT":
+        managed = managed_text(agent.config.agent.workspace, "heartbeat")
+        if managed and managed.strip():
+            return managed
     playbook = None
     if heartbeat_doc_store:
         playbook = (

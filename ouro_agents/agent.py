@@ -104,7 +104,24 @@ from .tool_preloads import filter_preloads, merge_preloads
 from .git_capability import detect_git_capability, log_git_capability
 from .memory.dream_git import configure_sandboxed_git
 from .security.workspace_guard import guard_workspace
-from .skills import get_skill_directory, load_startup_skills, set_skill_capabilities
+from .skills import (
+    get_skill_directory,
+    load_startup_skills,
+    set_disabled_skills,
+    set_skill_capabilities,
+)
+from .instructions import effective_text, sync_instructions
+from .managed_settings import (
+    REQUIRED_SERVERS,
+    apply_models,
+    cached_roles,
+    cached_settings,
+    clean_roles,
+    clean_settings,
+    local_model_ids,
+    store_roles,
+    store_settings,
+)
 from .soul import build_prompt
 from .subagents.context import SubAgentUsage
 from .subagents.delegate_utils import (
@@ -248,8 +265,9 @@ class OuroAgent:
         if config.agent.sandbox.mode == "docker":
             guard_workspace(self._workspace, protected_root(self._workspace))
 
-        soul_path = config.agent.workspace / "SOUL.md"
-        self.soul = soul_path.read_text() if soul_path.exists() else ""
+        # The copy the agent's controllers keep on Ouro, if it pulled one before;
+        # refresh_instructions() asks Ouro again once the agent is running.
+        self.soul = effective_text(config.agent.workspace, "soul")
         notes_path = config.agent.workspace / "NOTES.md"
         self.notes = notes_path.read_text() if notes_path.exists() else ""
         configure_sandboxed_git(config.agent.workspace, config.agent.sandbox)
@@ -259,6 +277,23 @@ class OuroAgent:
         log_git_capability(config.agent.name, self.git_capability)
         set_skill_capabilities(
             config.agent.workspace, self.git_capability.skill_capabilities
+        )
+        # What the agent's controllers chose for it on Ouro, as last pulled;
+        # apply_managed_settings() takes a newer answer once it is running.
+        self._local_model_ids = local_model_ids(config)
+        self._managed_settings = cached_settings(config.agent.workspace)
+        self._parked_servers: dict[str, tuple[dict, list[dict]]] = {}
+        # Controllers and trusted people named on Ouro, added to the config's
+        self._ouro_roles = (
+            cached_roles(config.agent.workspace)
+            if config.security.ouro_roles
+            else clean_roles({})
+        )
+        apply_models(
+            config, self._local_model_ids, self._managed_settings.get("models") or {}
+        )
+        set_disabled_skills(
+            config.agent.workspace, self._managed_settings.get("disabled_skills") or []
         )
         self.skills = load_startup_skills(config)
         self.skill_directory = get_skill_directory(config)
@@ -539,6 +574,7 @@ class OuroAgent:
             len(self.team_registry.team_ids()),
             len(context["controllers"]),
         )
+        self.refresh_instructions()
         if self._mcp_connected:
             self._init_doc_store()
 
@@ -643,17 +679,56 @@ class OuroAgent:
             security.controllers, cache
         )
         trusted_ids, _ = self._resolve_actor_entries(security.trusted, cache)
-
-        security.resolved_controller_ids = controller_ids
-        security.resolved_trusted_ids = trusted_ids
+        self._local_actor_ids = (controller_ids, trusted_ids)
+        self._merge_ouro_roles()
         security.controller_username = controller_username
 
         self._save_security_id_cache(cache)
+        controller_ids = security.resolved_controller_ids
+        trusted_ids = security.resolved_trusted_ids
         logger.info(
             "Resolved security actors: %d controller id(s), %d trusted id(s)",
             len(controller_ids),
             len(trusted_ids),
         )
+
+    def _merge_ouro_roles(self) -> None:
+        """Set the ids the authorization checks read: config plus Ouro."""
+        security = self.config.security
+        local_controllers, local_trusted = getattr(
+            self, "_local_actor_ids", ([], [])
+        )
+        roles = self._ouro_roles
+        controllers = list(dict.fromkeys([*local_controllers, *roles["controllers"]]))
+        trusted = [
+            uid
+            for uid in dict.fromkeys([*local_trusted, *roles["trusted"]])
+            if uid not in controllers
+        ]
+        security.resolved_controller_ids = controllers
+        security.resolved_trusted_ids = trusted
+
+    def apply_ouro_roles(self, raw: object) -> bool:
+        """Take who the owner named on Ouro as controllers and trusted.
+
+        They add to the config's lists and never remove from them. A role
+        taken away on Ouro is gone here at the next check-in. Returns True if
+        anything changed.
+        """
+        if not self.config.security.ouro_roles:
+            return False
+        roles = clean_roles(raw)
+        if roles == self._ouro_roles:
+            return False
+        store_roles(self.config.agent.workspace, roles)
+        self._ouro_roles = roles
+        self._merge_ouro_roles()
+        logger.info(
+            "Roles from Ouro: %d controller(s), %d trusted",
+            len(roles["controllers"]),
+            len(roles["trusted"]),
+        )
+        return True
 
     @staticmethod
     def _looks_like_user_id(value: str) -> bool:
@@ -1307,6 +1382,77 @@ class OuroAgent:
                 return int(spec.context_tokens)
         return 0
 
+    def refresh_instructions(self) -> None:
+        """Pull what the agent's controllers keep on Ouro: soul, heartbeat, settings."""
+        workspace = self.config.agent.workspace
+        if sync_instructions(self._get_ouro_client(), workspace):
+            self.soul = effective_text(workspace, "soul")
+            # Skills they keep there may have changed too
+            self.skills = load_startup_skills(self.config)
+            self.skill_directory = get_skill_directory(self.config)
+        # Report in too, which brings back the settings they chose (model,
+        # skills and tools turned off) before the run that is about to start
+        from .status_report import report_status
+
+        report_status(self)
+
+    def apply_managed_settings(self, raw: object) -> bool:
+        """Take the settings the agent's controllers keep on Ouro.
+
+        Models, skills and tool servers follow them from the next run on; a
+        run already going keeps what it started with. Returns True if anything
+        changed.
+        """
+        settings = clean_settings(raw)
+        if settings == self._managed_settings:
+            return False
+        workspace = self.config.agent.workspace
+        store_settings(workspace, settings)
+        self._managed_settings = settings
+
+        if apply_models(
+            self.config, self._local_model_ids, settings.get("models") or {}
+        ):
+            self.model = self._build_model(self.config.agent.model)
+        set_disabled_skills(workspace, settings.get("disabled_skills") or [])
+        self.skills = load_startup_skills(self.config)
+        self.skill_directory = get_skill_directory(self.config)
+        self._park_disabled_servers()
+        logger.info("Applied settings from Ouro: %s", settings or "none")
+        return True
+
+    def disabled_servers(self) -> set[str]:
+        """Tool servers the agent's controllers turned off on Ouro."""
+        return set(self._managed_settings.get("disabled_tools") or []) - set(
+            REQUIRED_SERVERS
+        )
+
+    def _park_disabled_servers(self) -> None:
+        """Take turned-off servers' tools out of the registry; put others back.
+
+        The registry is replaced, not edited, so a run that is reading it
+        keeps a consistent view.
+        """
+        disabled = self.disabled_servers()
+        tools = dict(self._deferred_tools)
+        index = list(self._deferred_index)
+        for server in [name for name in self._parked_servers if name not in disabled]:
+            parked_tools, parked_index = self._parked_servers.pop(server)
+            tools.update(parked_tools)
+            index.extend(parked_index)
+        for server in disabled:
+            entries = [item for item in index if item.get("server") == server]
+            if not entries:
+                continue
+            names = {item["tool"] for item in entries}
+            self._parked_servers[server] = (
+                {name: tools.pop(name) for name in names if name in tools},
+                entries,
+            )
+            index = [item for item in index if item.get("server") != server]
+        self._deferred_tools = tools
+        self._deferred_index = index
+
     def _get_ouro_client(self):
         """Build or return a cached Ouro SDK client for runtime platform calls.
 
@@ -1582,6 +1728,7 @@ class OuroAgent:
         for server in self.config.mcp_servers:
             self._connect_one_server(server)
         self._mcp_connected = True
+        self._park_disabled_servers()
 
         try:
             self._refresh_platform_context()
@@ -1821,6 +1968,7 @@ class OuroAgent:
         self._mcp_connections.clear()
         self._mcp_locks.clear()
         self._deferred_tools.clear()
+        self._parked_servers.clear()
         self._deferred_tools_by_raw_name.clear()
         self._deferred_index.clear()
         self._server_descriptions.clear()

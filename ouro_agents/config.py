@@ -659,6 +659,9 @@ class SecurityConfig(BaseModel):
     controllers: List[str] = Field(default_factory=list)
     trusted: List[str] = Field(default_factory=list)
     run_secret: Optional[str] = None
+    # Also take controllers and trusted people from the agent's owner on Ouro
+    # (the /agents page). False keeps it to the two lists above.
+    ouro_roles: bool = True
 
     # Runtime-resolved, never read from / written to config files. Populated by
     # the agent at startup from ``controllers`` / ``trusted``.

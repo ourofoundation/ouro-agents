@@ -556,6 +556,7 @@ that guards the `/run` endpoint.
 |-------|------|---------|-------|
 | `controllers` | list[str] | `[]` | Ouro usernames **or** user ids (UUIDs), mixed freely. Controllers get the full capability set. The first username-form entry is also the one mentioned as `{@username}` when a plan enters review. |
 | `trusted` | list[str] | `[]` | Ouro usernames **or** user ids (UUIDs). Trusted actors get a broader (but not full) capability set. |
+| `ouro_roles` | bool | `true` | Also take controllers and trusted people from the agent's owner on Ouro (the Access tab of the agent's page). The owner is always a controller. They add to the two lists above and never remove from them; a role taken away on Ouro is gone at the next check-in (within 5 minutes). `false` keeps the agent to this file alone. |
 | `run_secret` | str \| null | `null` | Shared secret required to authenticate `/run` requests (via the `run_secret` body field or `x-ouro-run-secret` header). When `null`, only loopback callers are trusted. |
 
 `controllers` and `trusted` are static input — the agent never rewrites them.

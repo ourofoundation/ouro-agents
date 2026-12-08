@@ -39,6 +39,21 @@ Builds the version-matched Docker sandbox bundled in the installed wheel. The
 local image includes Python/science dependencies plus `git` and `gh`; no runtime
 source checkout or private container-registry access is required.
 
+## `claim`
+
+```bash
+ouro-agents claim <code>
+```
+
+Gives the agent an owner on Ouro. The owner gets the code from **Add agent**
+on [ouro.foundation/agents](https://ouro.foundation/agents), signed in as
+themselves or for an organization they admin. Running `claim` with the
+agent's `OURO_API_KEY` proves they control the agent. A code works once and
+expires after 15 minutes.
+
+After that the owner, and the controllers they add, see the agent on the Agents
+page. The agent can't change or drop its owner; the owner releases it there.
+
 ## `serve`
 
 ```bash

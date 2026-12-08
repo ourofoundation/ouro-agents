@@ -33,6 +33,9 @@ logger = logging.getLogger(__name__)
 _BUILTIN_DIR = Path(__file__).parent
 
 _index_cache: dict[str, "dict[str, SkillEntry]"] = {}
+# Before skills turned off from Ouro are removed (see set_disabled_skills)
+_full_index_cache: dict[str, dict[str, "SkillEntry"]] = {}
+_disabled: dict[str, frozenset[str]] = {}
 
 # Runtime capabilities per workspace (see ``set_skill_capabilities``). Skills
 # whose ``requires:`` is not a subset are dropped from the index entirely.
@@ -119,6 +122,56 @@ def _workspace_key(workspace: Optional[Path]) -> str:
     return str(Path(workspace).resolve()) if workspace else "__builtins_only__"
 
 
+def managed_skills_dir(workspace: Path | str) -> Path:
+    """Where skills pulled from Ouro are kept (see ``instructions``).
+
+    Under the protected directory, which the agent's own tools can't write to.
+    """
+    from ..tools.workspace_paths import protected_root
+
+    return protected_root(workspace) / "instructions" / "skills"
+
+
+def _local_entries(workspace: Optional[Path] = None) -> dict[str, SkillEntry]:
+    """The agent's own skills: built-in ones, then its workspace's on top."""
+    index: dict[str, SkillEntry] = {}
+
+    for f in sorted(_BUILTIN_DIR.glob("*.md")):
+        index[f.stem] = SkillEntry(f.stem, f.read_text())
+
+    if workspace:
+        ws_dir = Path(workspace) / "skills"
+        if ws_dir.exists():
+            for f in sorted(ws_dir.glob("*.md")):
+                index[f.stem] = SkillEntry(f.stem, f.read_text())
+    return index
+
+
+def local_skill_files(workspace: Optional[Path] = None) -> dict[str, str]:
+    """Name → file text for the agent's own skills, ignoring ones from Ouro."""
+    return {name: entry.full_text for name, entry in _local_entries(workspace).items()}
+
+
+def compose_managed_skill(
+    workspace: Optional[Path], name: str, description: str, body: str
+) -> str:
+    """A skill from Ouro as a skill file: frontmatter, then the body.
+
+    Ouro holds the description and the body. How the skill loads (``load``,
+    ``requires``, ``extends``) stays with the agent's own file of that name,
+    so a controller rewriting a skill can't change what it is allowed to need.
+    """
+    local = _local_entries(workspace).get(name)
+    meta = {
+        key: value
+        for key, value in (local.meta if local else {}).items()
+        if key in ("load", "requires", "extends")
+    }
+    meta["description"] = " ".join(description.split())
+    front = yaml.safe_dump(meta, sort_keys=True, allow_unicode=True).strip()
+    return f"---\n{front}\n---\n\n{body.strip()}\n"
+
+
 def _build_index(workspace: Optional[Path] = None) -> dict[str, SkillEntry]:
     """Build a name → SkillEntry mapping, merging built-in + workspace.
 
@@ -129,16 +182,14 @@ def _build_index(workspace: Optional[Path] = None) -> dict[str, SkillEntry]:
     if cache_key in _index_cache:
         return _index_cache[cache_key]
 
-    index: dict[str, SkillEntry] = {}
+    index = _local_entries(workspace)
 
-    for f in sorted(_BUILTIN_DIR.glob("*.md")):
-        index[f.stem] = SkillEntry(f.stem, f.read_text())
-
-    if workspace:
-        ws_dir = workspace / "skills"
-        if ws_dir.exists():
-            for f in sorted(ws_dir.glob("*.md")):
-                index[f.stem] = SkillEntry(f.stem, f.read_text())
+    # Skills the agent's controllers keep on Ouro win over its own files
+    for f in sorted(managed_skills_dir(workspace).glob("*.md")) if workspace else []:
+        try:
+            index[f.stem] = SkillEntry(f.stem, f.read_text())
+        except OSError:
+            continue
 
     available = _capabilities.get(cache_key, frozenset())
     index = {
@@ -146,6 +197,13 @@ def _build_index(workspace: Optional[Path] = None) -> dict[str, SkillEntry]:
         for name, entry in index.items()
         if entry.requires <= available
     }
+    _full_index_cache[cache_key] = index
+
+    disabled = _disabled.get(cache_key, frozenset())
+    if disabled:
+        index = {
+            name: entry for name, entry in index.items() if name not in disabled
+        }
 
     _index_cache[cache_key] = index
     return index
@@ -257,6 +315,39 @@ def _render_with_addenda(
 def invalidate_skill_cache(workspace: Optional[Path] = None) -> None:
     """Drop the cached skill index after workspace skill files change."""
     _index_cache.pop(_workspace_key(workspace), None)
+    _full_index_cache.pop(_workspace_key(workspace), None)
+
+
+def set_disabled_skills(
+    workspace: Optional[Path], names: frozenset[str] | set[str] | list[str]
+) -> None:
+    """Turn skills off for a workspace (see ``managed_settings``).
+
+    A disabled skill is left out of the prompt and the directory and can't be
+    loaded, exactly as if its file weren't there.
+    """
+    key = _workspace_key(workspace)
+    _disabled[key] = frozenset(names)
+    _index_cache.pop(key, None)
+
+
+def list_skills_with_state(workspace: Optional[Path] = None) -> list[dict]:
+    """Every skill the workspace has, with whether it is turned on."""
+    _build_index(workspace)
+    key = _workspace_key(workspace)
+    full = _full_index_cache.get(key, {})
+    _, valid_child_names = _attach_children(full)
+    disabled = _disabled.get(key, frozenset())
+    return [
+        {
+            "name": name,
+            "description": entry.description
+            or entry.body.strip().split("\n")[0].lstrip("# ").strip(),
+            "enabled": name not in disabled,
+        }
+        for name, entry in full.items()
+        if name not in valid_child_names
+    ]
 
 
 def set_skill_capabilities(

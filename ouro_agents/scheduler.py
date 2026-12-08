@@ -251,6 +251,8 @@ def heartbeat_trigger(
 
 SYSTEM_HEARTBEAT_ID = "system:heartbeat"
 SYSTEM_DREAM_ID = "system:dream"
+SYSTEM_CHECK_IN_ID = "system:check-in"
+CHECK_IN_MINUTES = 5
 SYSTEM_PROTECTED_IDS = frozenset({SYSTEM_HEARTBEAT_ID, SYSTEM_DREAM_ID})
 
 
@@ -323,6 +325,17 @@ class AgentScheduler:
             self._register_heartbeat(config.heartbeat)
         if config.dream.enabled:
             self._register_dream(config.dream)
+        # Keeps the report on Ouro fresh and picks up what its controllers change
+        # there without waiting for the next heartbeat
+        self._scheduler.add_job(
+            self.check_in,
+            trigger=IntervalTrigger(minutes=CHECK_IN_MINUTES),
+            id=SYSTEM_CHECK_IN_ID,
+            name="Check in with Ouro",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
         self._scheduler.start()
         task_count = len(self.store.load())
         logger.debug(
@@ -344,6 +357,30 @@ class AgentScheduler:
         if self._scheduler.running:
             self._scheduler.shutdown(wait=False)
             logger.info("Scheduler stopped")
+
+    async def report_status(self) -> None:
+        """Tell the agent's controllers on Ouro how it is set up and when it next runs."""
+        if not self._agent:
+            return
+        try:
+            from .status_report import report_status
+
+            await asyncio.to_thread(report_status, self._agent)
+        except Exception:
+            logger.debug("Status report failed", exc_info=True)
+
+    async def check_in(self) -> None:
+        """Pull what the agent's controllers keep on Ouro, and report to them.
+
+        Soul, heartbeat, skills and settings changed there reach the agent
+        within a few minutes instead of at its next heartbeat.
+        """
+        if not self._agent:
+            return
+        try:
+            await asyncio.to_thread(self._agent.refresh_instructions)
+        except Exception:
+            logger.debug("Check-in with Ouro failed", exc_info=True)
 
     def next_run_times(self) -> dict[str, datetime]:
         """Job id → next fire time for registered jobs (empty before start)."""
@@ -474,6 +511,8 @@ class AgentScheduler:
             logger.info("Heartbeat cancelled")
         except Exception:
             logger.exception("Heartbeat failed")
+        finally:
+            await self.report_status()
 
     def _register_dream(self, dream_config) -> None:
         heartbeat_hours = (
@@ -538,6 +577,8 @@ class AgentScheduler:
             logger.info("Dream cycle complete")
         except Exception:
             logger.exception("Dream cycle failed")
+        finally:
+            await self.report_status()
 
 
     async def _execute_task(self, task_id: str) -> None:
