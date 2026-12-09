@@ -163,3 +163,124 @@ def test_summaries_only_when_steps_are_off(tmp_path):
     store.write(_record("heartbeat"))
     report_runs(agent)
     assert "steps" not in posted[0][1]["runs"][0]
+
+
+# -- Live runs -------------------------------------------------------------------
+
+
+class _FakeProgressServer:
+    """Answers POST /agents/runs/progress like report_agent_run_progress()."""
+
+    def __init__(self, *, live: bool = True, drop_first: bool = False):
+        self.live = live
+        self.drop_first = drop_first
+        self.steps: list[dict] = []
+        self.posts: list[dict] = []
+
+    def post(self, path, json):  # noqa: A002 - mirrors httpx
+        assert path == "/agents/runs/progress"
+        self.posts.append(json)
+        if self.drop_first and len(self.posts) == 1:
+            return SimpleNamespace(is_success=False, status_code=502, json=lambda: None)
+        if not self.live:
+            data = {"live": False, "steps": 0, "full": False}
+        else:
+            offset = json["step_offset"]
+            if offset <= len(self.steps):
+                self.steps.extend(json["steps"][len(self.steps) - offset :])
+            data = {"live": True, "steps": len(self.steps), "full": False}
+        return SimpleNamespace(is_success=True, status_code=200, json=lambda: {"data": data})
+
+
+def _live_agent(server, **config):
+    agent = SimpleNamespace(
+        config=SimpleNamespace(run_log=RunLogConfig(**config)),
+        _ouro_operated=True,
+        _get_ouro_client=lambda: SimpleNamespace(client=server),
+    )
+    return agent
+
+
+def _action(n: int, text: str = ""):
+    from smolagents.memory import ActionStep
+    from smolagents.monitoring import Timing
+
+    return ActionStep(
+        step_number=n,
+        timing=Timing(start_time=0.0, end_time=1.0),
+        model_output=text or f"step {n}",
+        observations=f"observed {n}",
+    )
+
+
+def test_live_run_only_for_operated_top_level_autonomous_runs():
+    from ouro_agents.run_report import LiveRun
+
+    server = _FakeProgressServer()
+    agent = _live_agent(server)
+    record = RunRecord(run_id=str(uuid.uuid4()), mode="chat")
+    assert LiveRun.start(agent, record) is None
+    child = RunRecord(run_id=str(uuid.uuid4()), mode="plan", parent_run_id=str(uuid.uuid4()))
+    assert LiveRun.start(agent, child) is None
+    off = _live_agent(server, report_live=False)
+    assert LiveRun.start(off, RunRecord(run_id=str(uuid.uuid4()), mode="heartbeat")) is None
+    agent._ouro_operated = False
+    assert LiveRun.start(agent, RunRecord(run_id=str(uuid.uuid4()), mode="heartbeat")) is None
+
+
+def test_live_run_sends_each_new_step_once_and_masks_them(monkeypatch):
+    from ouro_agents.run_report import LiveRun
+
+    monkeypatch.setenv("SERVICE_TOKEN", "live-secret-value-1234567")
+    server = _FakeProgressServer(drop_first=True)
+    record = RunRecord(run_id=str(uuid.uuid4()), mode="heartbeat", task="check the queue")
+    live = LiveRun(_live_agent(server), record, RunLogConfig())
+
+    inner = SimpleNamespace(memory=SimpleNamespace(steps=[]))
+    first = _action(1, "using live-secret-value-1234567")
+    live.step_callback(first, agent=inner)
+    assert live._send()  # dropped by the server: nothing recorded as sent
+    assert live._sent == 0
+    inner.memory.steps.append(first)
+    live._send()
+    assert [s["n"] for s in server.steps] == [1]
+    assert "live-secret-value" not in json.dumps(server.steps)
+
+    second = _action(2)
+    live.step_callback(second, agent=inner)  # not in memory yet: still included
+    live._send()
+    assert [s["n"] for s in server.steps] == [1, 2]
+    assert server.posts[-1]["step_offset"] == 1
+    assert [s["n"] for s in server.posts[-1]["steps"]] == [2]
+    summary = server.posts[-1]["run"]
+    assert summary["mode"] == "heartbeat" and summary["num_steps"] == 2
+    assert summary["task"] == "check the queue"
+
+    live._send()  # keepalive: no steps
+    assert server.posts[-1]["steps"] == []
+
+
+def test_live_run_stops_once_the_run_is_finished_on_ouro():
+    from ouro_agents.run_report import LiveRun
+
+    server = _FakeProgressServer(live=False)
+    record = RunRecord(run_id=str(uuid.uuid4()), mode="dream")
+    live = LiveRun(_live_agent(server), record, RunLogConfig())
+    assert live._send() is False
+
+
+def test_live_run_thread_reports_start_and_stops_on_finish():
+    from ouro_agents.run_report import LiveRun
+
+    server = _FakeProgressServer()
+    record = RunRecord(run_id=str(uuid.uuid4()), mode="plan")
+    live = LiveRun.start(_live_agent(server), record)
+    assert live is not None
+    import time as _time
+
+    deadline = _time.monotonic() + 3
+    while not server.posts and _time.monotonic() < deadline:
+        _time.sleep(0.02)
+    live.finish()
+    assert server.posts and server.posts[0]["run"]["mode"] == "plan"
+    assert not live._thread.is_alive()

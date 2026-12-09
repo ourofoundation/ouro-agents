@@ -1008,6 +1008,9 @@ class RunLogConfig(BaseModel):
     report_steps: bool = True
     # How far back to send runs the first time (the rest stay local)
     report_backfill_days: int = 14
+    # While a heartbeat, dream or plan runs, send each step as it finishes so
+    # the agent's page can follow it live (needs report_to_ouro)
+    report_live: bool = True
 
     # Agent-facing recall tools (recall_runs / get_run_detail).
     expose_to_agent: bool = True

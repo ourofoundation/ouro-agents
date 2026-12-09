@@ -13,6 +13,13 @@ each run's summary; ``run_log.report_to_ouro: false`` sends nothing.
 
 Sending is best-effort and resumable. Runs Ouro kept are recorded in the run
 log and never sent again; anything else is retried at the next check-in.
+
+While a top-level heartbeat, dream or plan runs, :class:`LiveRun` also sends it
+as it goes to ``POST /agents/runs/progress``: once when it starts, then its new
+steps as each finishes (at most every few seconds), and a keepalive every
+minute while a slow tool call runs. When the run ends, the finished run is sent
+at once and replaces what was sent live. ``run_log.report_live: false`` turns
+this off.
 """
 
 from __future__ import annotations
@@ -22,6 +29,7 @@ import logging
 import os
 import re
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -218,11 +226,13 @@ def build_run(row: dict, step_rows: list[dict], *, with_steps: bool, secrets: li
     return run
 
 
-def report_runs(agent: Any) -> int:
+def report_runs(agent: Any, *, wait: bool = False) -> int:
     """Send runs Ouro doesn't have yet. Returns how many it kept.
 
     Only for an agent someone operates on Ouro (the last status report was
     kept). Never raises; a run that couldn't be sent is tried again next time.
+    ``wait`` waits for a send already under way instead of leaving it at that
+    (right after a run ends, so the finished run goes out now).
     """
     config = getattr(getattr(agent, "config", None), "run_log", None)
     store = getattr(agent, "_run_log", None)
@@ -230,7 +240,8 @@ def report_runs(agent: Any) -> int:
         return 0
     if not getattr(agent, "_ouro_operated", False):
         return 0
-    if not _send_lock.acquire(blocking=False):
+    acquired = _send_lock.acquire(timeout=60) if wait else _send_lock.acquire(blocking=False)
+    if not acquired:
         return 0  # another check-in is already sending
     try:
         return _report_runs(agent, store, config)
@@ -304,3 +315,183 @@ def _post(ouro: Any, batch: list[dict]) -> Optional[list[str]]:
     # The run log keeps the ids as the agent wrote them
     sent = {run["run_id"]: run for run in batch}
     return [run_id for run_id in (str(k) for k in kept) if run_id in sent]
+
+
+# -- Live runs ---------------------------------------------------------------
+
+# Steps go out at most this often; a keepalive goes out when nothing else has
+_LIVE_MIN_INTERVAL_S = 2.5
+_LIVE_KEEPALIVE_S = 60.0
+_LIVE_BATCH_BYTES = 1_500_000
+
+
+def _step_row(record: Any) -> dict:
+    """A RunStepRecord as the run log's row, so it goes through :func:`_step`."""
+    return {
+        "step_number": record.step_number,
+        "step_type": record.step_type,
+        "model_output": record.model_output,
+        "reasoning": record.reasoning,
+        "tool_calls_json": json.dumps(record.tool_calls or [], default=str),
+        "observations": record.observations,
+        "error": record.error,
+        "is_final_answer": record.is_final_answer,
+        "duration_s": record.duration_s,
+    }
+
+
+class LiveRun:
+    """Sends one running heartbeat, dream or plan to Ouro while it runs.
+
+    :meth:`step_callback` goes in the run's smolagents ``step_callbacks``; it
+    only snapshots the steps, and a background thread does the sending, so the
+    run never waits on Ouro. :meth:`finish` stops it; the finished run itself
+    goes out through :func:`report_runs`.
+    """
+
+    @classmethod
+    def start(cls, agent: Any, record: Any) -> Optional["LiveRun"]:
+        """A live sender for ``record``, or None when this run isn't followed."""
+        config = getattr(getattr(agent, "config", None), "run_log", None)
+        if config is None or not config.report_to_ouro or not config.report_live:
+            return None
+        if not getattr(agent, "_ouro_operated", False):
+            return None
+        if record.parent_run_id or str(record.mode or "").lower() not in REPORTED_MODES:
+            return None
+        if _uuid_or_none(record.run_id) is None:
+            return None
+        live = cls(agent, record, config)
+        live._thread.start()
+        return live
+
+    def __init__(self, agent: Any, record: Any, config: Any) -> None:
+        self._agent = agent
+        self._record = record
+        self._with_steps = bool(config.report_steps)
+        self._observations = bool(config.capture_observations)
+        self._reasoning = bool(config.capture_reasoning)
+        self._secrets = _env_secrets()
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._done = threading.Event()
+        self._rows: list[dict] = []
+        self._sent = 0  # steps Ouro has
+        self._full = False
+        self._wake.set()  # show the run as running right away
+        self._thread = threading.Thread(
+            target=self._loop, name=f"live-run-{record.run_id}", daemon=True
+        )
+
+    # On the run's thread ---------------------------------------------------
+
+    def step_callback(self, memory_step: Any, agent: Any = None) -> None:
+        """smolagents calls this as each step finishes, before adding it to
+        memory; snapshot the steps so far including this one."""
+        if agent is None or self._done.is_set():
+            return
+        try:
+            from types import SimpleNamespace
+
+            from smolagents.memory import FinalAnswerStep
+
+            from .utils.conversation import extract_run_steps
+
+            steps = list(getattr(agent.memory, "steps", []) or [])
+            if not isinstance(memory_step, FinalAnswerStep) and not any(
+                step is memory_step for step in steps
+            ):
+                steps.append(memory_step)
+            records = extract_run_steps(SimpleNamespace(memory=SimpleNamespace(steps=steps)))
+            rows = []
+            for record in records:
+                row = _step_row(record)
+                if not self._observations:
+                    row["observations"] = None
+                if not self._reasoning:
+                    row["reasoning"] = None
+                rows.append(row)
+            with self._lock:
+                self._rows = rows
+            self._wake.set()
+        except Exception:
+            logger.debug("Live run snapshot failed", exc_info=True)
+
+    def finish(self) -> None:
+        self._done.set()
+        self._wake.set()
+        self._thread.join(timeout=5)
+
+    # On the sender thread ------------------------------------------------------
+
+    def _loop(self) -> None:
+        last = 0.0
+        while not self._done.is_set():
+            self._wake.wait(timeout=_LIVE_KEEPALIVE_S)
+            if self._done.is_set():
+                return
+            pause = _LIVE_MIN_INTERVAL_S - (time.monotonic() - last)
+            if pause > 0 and self._done.wait(pause):
+                return
+            self._wake.clear()
+            last = time.monotonic()
+            try:
+                if not self._send():
+                    return
+            except Exception:
+                logger.debug("Sending a live run to Ouro failed", exc_info=True)
+
+    def _summary(self, rows: list[dict]) -> dict:
+        record = self._record
+        actions = [row for row in rows if row.get("step_type") in ("action", "final")]
+        tool_calls = 0
+        for row in actions:
+            try:
+                tool_calls += len(json.loads(row.get("tool_calls_json") or "[]"))
+            except (TypeError, ValueError):
+                pass
+        return {
+            "run_id": _uuid_or_none(record.run_id),
+            "tick_id": _uuid_or_none(record.tick_id),
+            "mode": str(record.mode).lower(),
+            "started_at": record.started_at,
+            "model": _clip(record.model or "", 200) or None,
+            "team_id": _uuid_or_none(record.team_id),
+            "task": mask_secrets(_clip(record.task or "", _TASK_CHARS), self._secrets) or "",
+            "num_steps": len(actions),
+            "num_tool_calls": tool_calls,
+        }
+
+    def _send(self) -> bool:
+        """One progress report. False once Ouro no longer follows the run."""
+        ouro = self._agent._get_ouro_client()
+        if ouro is None:
+            return True
+        with self._lock:
+            rows = list(self._rows)
+        batch: list[dict] = []
+        if self._with_steps and not self._full:
+            size = 0
+            for row in rows[self._sent :]:
+                step = _step(row, _STEP_CAPS, self._secrets)
+                step_size = len(json.dumps(step, ensure_ascii=False, default=str))
+                if batch and size + step_size > _LIVE_BATCH_BYTES:
+                    break
+                batch.append(step)
+                size += step_size
+        response = ouro.client.post(
+            "/agents/runs/progress",
+            json={"run": self._summary(rows), "step_offset": self._sent, "steps": batch},
+        )
+        body = response.json() if response.is_success else None
+        data = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(data, dict):
+            logger.debug("Ouro refused a live run update (%s)", response.status_code)
+            return True
+        if not data.get("live"):
+            return False
+        self._sent = int(data.get("steps") or 0)
+        self._full = bool(data.get("full"))
+        if self._with_steps and not self._full and self._sent < len(rows):
+            self._wake.set()  # more to send
+        return True

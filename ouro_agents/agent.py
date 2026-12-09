@@ -179,6 +179,7 @@ from .utils.streaming import IntermediateContentStreamer
 from .uuid_v7 import uuid7_str
 
 if TYPE_CHECKING:
+    from .run_report import LiveRun
     from .subagents.context import SubAgentContext
 
 logger = logging.getLogger(__name__)
@@ -3323,6 +3324,7 @@ class OuroAgent:
         token = kwargs.get("cancellation_token")
         with bind_run_context(run_ctx):
             self._active_runs.register(run_ctx, token or RunCancellationToken())
+            record._live = self._start_live_run(record)
             try:
                 result = self._run_blocking_inner(record, **kwargs)
                 record.mark_success(result)
@@ -3336,7 +3338,39 @@ class OuroAgent:
             finally:
                 record.finalize_timing(time.monotonic() - started)
                 self._finalize_run_record(record)
+                self._send_finished_run(record)
                 self._active_runs.unregister(run_uid)
+
+    def _start_live_run(self, record: RunRecord) -> Optional["LiveRun"]:
+        """Follow a heartbeat, dream or plan on Ouro while it runs, if operated."""
+        try:
+            from .run_report import LiveRun
+
+            return LiveRun.start(self, record)
+        except Exception:
+            logger.debug("Could not start sending the run live", exc_info=True)
+            return None
+
+    def _send_finished_run(self, record: RunRecord) -> None:
+        """Stop the live updates and send the finished run now, in the
+        background, instead of at the next check-in."""
+        live = record._live
+        record._live = None
+        if live is not None:
+            live.finish()
+        from .run_report import REPORTED_MODES, report_runs
+
+        if record.parent_run_id or str(record.mode).lower() not in REPORTED_MODES:
+            return
+        if not getattr(self, "_ouro_operated", False):
+            return
+        threading.Thread(
+            target=report_runs,
+            args=(self,),
+            kwargs={"wait": True},
+            name=f"send-run-{record.run_id}",
+            daemon=True,
+        ).start()
 
     def _run_blocking_inner(
         self,
@@ -3771,6 +3805,9 @@ class OuroAgent:
         # Instead we call observer.on_step_persist from the ActionStep branch of
         # the streaming loop, after _flush_intermediate, to keep the order correct.
         step_callbacks = [step_callback]
+        if record._live is not None:
+            # Each finished step goes to Ouro so the run can be followed live
+            step_callbacks.append(record._live.step_callback)
 
         from .tools.observation_policy import to_observation_policy
 

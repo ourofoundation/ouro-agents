@@ -115,6 +115,8 @@ class RunRecord:
     # when a run errors mid-flight. Never persisted.
     _agent: Any = field(default=None, repr=False, compare=False)
     _model_obj: Any = field(default=None, repr=False, compare=False)
+    # Sends the run to Ouro while it runs (run_report.LiveRun), if followed
+    _live: Any = field(default=None, repr=False, compare=False)
 
     # ---- lifecycle helpers -------------------------------------------------
 
