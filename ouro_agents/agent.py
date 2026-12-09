@@ -94,7 +94,7 @@ from .chat_compaction import (
     should_compact,
 )
 from .run_log import ChatTurnRecord, RunLogStore, RunRecord, capture_run_steps
-from .security.policy import Capability, CapabilityEnvelope
+from .security.policy import ActorRole, Capability, CapabilityEnvelope
 from .security.tool_capabilities import (
     filter_deferred_by_servers,
     filter_deferred_excluding,
@@ -1957,6 +1957,7 @@ class OuroAgent:
         event_type: str = "",
         cancellation_token: Optional[RunCancellationToken] = None,
         observer: Optional[AgentObserver] = None,
+        actor_role: Optional[ActorRole] = None,
     ):
         """Build the tool list and directory string for a single run.
 
@@ -2098,6 +2099,9 @@ class OuroAgent:
                     if profile.name == "dream"
                     else self.config.run_log.agent_default_scope
                 ),
+                # A controller sees all of its runs on Ouro, so it may ask
+                # about any of them from any chat
+                max_scope="all" if actor_role == ActorRole.CONTROLLER else None,
                 max_results=self.config.run_log.agent_max_results,
                 max_detail_chars=self.config.run_log.agent_max_detail_chars,
             )
@@ -3491,6 +3495,7 @@ class OuroAgent:
             event_type=event_type or "",
             cancellation_token=token,
             observer=observer,
+            actor_role=capability_envelope.role if capability_envelope else None,
         )
         if extra_tools:
             all_tools.extend(extra_tools)

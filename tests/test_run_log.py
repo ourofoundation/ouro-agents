@@ -452,16 +452,82 @@ def test_all_ceiling_sees_every_team(tmp_path):
     store.close()
 
 
-def test_get_run_detail_truncates_to_budget(tmp_path):
+def test_max_scope_widens_on_request_only(tmp_path):
+    # A controller's chat: team by default, any run when asked for
     store = RunLogStore(tmp_path / "runs.db")
-    rec = RunRecord(run_id="big", mode="chat", team_id="t1")
-    rec.set_steps([RunStepRecord(step_type="action", observations="y" * 10000)])
-    store.write(rec)
-    _, detail = make_run_history_tools(
-        store, current_run_id=None, team_id="t1", conversation_id=None,
-        default_scope="team", max_detail_chars=500,
+    _seed(store)
+    recall, detail = make_run_history_tools(
+        store, current_run_id="cur", team_id="t1", conversation_id=None,
+        default_scope="team", max_scope="all",
     )
-    out = json.loads(detail("big"))
-    assert "truncated" in out["steps"][0]["observations"]
+    default = json.loads(recall())
+    assert default["scope"] == "team"
+    assert "other" not in {r["run_id"] for r in default["runs"]}
+    wide = json.loads(recall(scope="all"))
+    assert wide["scope"] == "all"
+    assert "other" in {r["run_id"] for r in wide["runs"]}
+    assert json.loads(detail("other"))["run_id"] == "other"
+    store.close()
+
+
+def test_max_scope_never_narrows_the_default(tmp_path):
+    store = RunLogStore(tmp_path / "runs.db")
+    _seed(store)
+    recall, _ = make_run_history_tools(
+        store, current_run_id="cur", team_id="t1", conversation_id=None,
+        default_scope="all", max_scope="conversation",
+    )
+    assert json.loads(recall())["scope"] == "all"
+    store.close()
+
+
+def _big_run(store):
+    rec = RunRecord(run_id="big", mode="heartbeat", team_id="t1", task="t" * 9000)
+    rec.set_steps(
+        [
+            RunStepRecord(
+                step_number=n,
+                step_type="action",
+                model_output="m" * 3000,
+                tool_calls=[{"name": "create_file", "args": {"blob": "b" * 20000}}],
+                observations="y" * 10000,
+                error="boom" if n == 3 else None,
+            )
+            for n in range(1, 13)
+        ]
+    )
+    store.write(rec)
+    return make_run_history_tools(
+        store, current_run_id=None, team_id="t1", conversation_id=None,
+        default_scope="team", max_detail_chars=6000,
+    )[1]
+
+
+def test_get_run_detail_outlines_by_default(tmp_path):
+    store = RunLogStore(tmp_path / "runs.db")
+    detail = _big_run(store)
+    raw = detail("big")
+    out = json.loads(raw)
+    assert len(raw) < 8000  # was ~400k with every field in full
+    assert out["num_steps"] == 12 and len(out["outline"]) == 12
+    assert len(out["task"]) <= 1500
+    step = out["outline"][2]
+    assert step["called"][0].startswith("create_file(")
+    assert step["result_chars"] == 10000
+    assert step["error"] == "boom"
+    assert "steps=" in out["next"]
+    store.close()
+
+
+def test_get_run_detail_shows_chosen_steps_clipped(tmp_path):
+    store = RunLogStore(tmp_path / "runs.db")
+    detail = _big_run(store)
+    out = json.loads(detail("big", steps="3,5-6"))
+    assert [s["step"] for s in out["steps"]] == [3, 5, 6]
+    assert "task" not in out
+    assert len(json.dumps(out)) < 9000
     assert len(out["steps"][0]["observations"]) < 10000
+    assert out["steps"][0]["tool_calls"][0]["name"] == "create_file"
+    assert "error" in json.loads(detail("big", steps="40"))
+    assert "error" in json.loads(detail("big", steps="x"))
     store.close()
