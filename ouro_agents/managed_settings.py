@@ -2,11 +2,13 @@
 
 An agent with an owner on Ouro (see ``ouro-agents claim``) gets these back
 each time it reports its status. They sit on top of the local config and can
-do exactly three things:
+do exactly these things:
 
 - run a model tier (``strong`` / ``mid`` / ``light``) on a different model id
 - turn off skills the agent already has
 - turn off tool servers the agent already has (never ``ouro``)
+- turn the heartbeat on or off, and set how often it runs and its active hours
+- turn the dream on or off, and set the time of day it runs
 
 Nothing here can add a tool server, a command, an env var or a skill: those
 live only in the agent's own config and workspace. Whatever Ouro sends is
@@ -25,11 +27,13 @@ unreachable. Removing a setting on Ouro puts the local config back.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .tools.workspace_paths import protected_root
 
@@ -63,6 +67,75 @@ def _names(value: Any) -> list[str]:
     return seen
 
 
+_CLOCK_RE = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+_HEARTBEAT_EVERY_RE = re.compile(r"^([1-9][0-9]{0,3})([mh])$")
+# A heartbeat from Ouro runs every 5 minutes at the most, once a day at the least
+_HEARTBEAT_MINUTES = (5, 24 * 60)
+
+
+def _clock(value: Any) -> str | None:
+    return value if isinstance(value, str) and _CLOCK_RE.match(value) else None
+
+
+def _time_zone(value: Any) -> str | None:
+    if not isinstance(value, str) or not value or len(value) > 64:
+        return None
+    try:
+        ZoneInfo(value)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    return value
+
+
+def _heartbeat_every(value: Any) -> str | None:
+    match = _HEARTBEAT_EVERY_RE.match(value) if isinstance(value, str) else None
+    if not match:
+        return None
+    minutes = int(match.group(1)) * (60 if match.group(2) == "h" else 1)
+    low, high = _HEARTBEAT_MINUTES
+    return value if low <= minutes <= high else None
+
+
+def _clean_heartbeat(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    clean: dict[str, Any] = {}
+    if isinstance(raw.get("enabled"), bool):
+        clean["enabled"] = raw["enabled"]
+    every = _heartbeat_every(raw.get("every"))
+    if every:
+        clean["every"] = every
+    if "active_hours" in raw:
+        hours = raw["active_hours"]
+        if hours is None:
+            # All day, whatever the local config says
+            clean["active_hours"] = None
+        elif isinstance(hours, dict):
+            start, end = _clock(hours.get("start")), _clock(hours.get("end"))
+            if start and end:
+                window = {"start": start, "end": end}
+                zone = _time_zone(hours.get("timezone"))
+                if zone:
+                    window["timezone"] = zone
+                clean["active_hours"] = window
+    return clean
+
+
+def _clean_dream(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    clean: dict[str, Any] = {}
+    if isinstance(raw.get("enabled"), bool):
+        clean["enabled"] = raw["enabled"]
+    at = _clock(raw.get("at"))
+    if at:
+        clean["at"] = at
+    zone = _time_zone(raw.get("timezone"))
+    if zone:
+        clean["timezone"] = zone
+    return clean
+
+
 def clean_settings(raw: Any) -> dict[str, Any]:
     """Keep only what a controller is allowed to set; drop everything else."""
     if not isinstance(raw, dict):
@@ -89,6 +162,12 @@ def clean_settings(raw: Any) -> dict[str, Any]:
     ]
     if tools:
         clean["disabled_tools"] = tools
+    heartbeat = _clean_heartbeat(raw.get("heartbeat"))
+    if heartbeat:
+        clean["heartbeat"] = heartbeat
+    dream = _clean_dream(raw.get("dream"))
+    if dream:
+        clean["dream"] = dream
     return clean
 
 
@@ -222,4 +301,63 @@ def apply_models(config: Any, local: dict[str, Any], managed: dict[str, str]) ->
         if getattr(target, field, None) != effective[tier]:
             setattr(target, field, effective[tier])
             changed = True
+    return changed
+
+
+_HEARTBEAT_FIELDS = ("enabled", "every", "active_hours")
+_DREAM_FIELDS = ("enabled", "every", "at", "timezone")
+
+
+def local_schedule(config: Any) -> dict[str, dict[str, Any]]:
+    """The heartbeat and dream schedule in the agent's own config."""
+    heartbeat = getattr(config, "heartbeat", None)
+    dream = getattr(config, "dream", None)
+    snapshot = {
+        "heartbeat": {
+            field: copy.deepcopy(getattr(heartbeat, field, None))
+            for field in _HEARTBEAT_FIELDS
+        },
+        "dream": {field: getattr(dream, field, None) for field in _DREAM_FIELDS},
+    }
+    # An empty window and no window both mean all day
+    snapshot["heartbeat"]["active_hours"] = (
+        snapshot["heartbeat"]["active_hours"] or None
+    )
+    return snapshot
+
+
+def apply_schedule(
+    config: Any, local: dict[str, dict[str, Any]], managed: dict[str, Any]
+) -> bool:
+    """Set the heartbeat and dream schedule from Ouro over the local config.
+
+    A field Ouro leaves out goes back to the local value. A dream time from
+    Ouro makes the dream daily at that time. Returns True if anything changed;
+    the caller then registers the scheduler's jobs again.
+    """
+    heartbeat = getattr(config, "heartbeat", None)
+    dream = getattr(config, "dream", None)
+    if heartbeat is None or dream is None or not local:
+        return False
+
+    wanted_heartbeat = dict(local.get("heartbeat") or {})
+    wanted_heartbeat.update(managed.get("heartbeat") or {})
+    wanted_dream = dict(local.get("dream") or {})
+    managed_dream = managed.get("dream") or {}
+    wanted_dream.update(managed_dream)
+    if managed_dream.get("at"):
+        wanted_dream["every"] = None
+
+    changed = False
+    for target, wanted, fields in (
+        (heartbeat, wanted_heartbeat, _HEARTBEAT_FIELDS),
+        (dream, wanted_dream, _DREAM_FIELDS),
+    ):
+        for field in fields:
+            value = copy.deepcopy(wanted.get(field))
+            if field == "enabled":
+                value = bool(value)
+            if getattr(target, field, None) != value:
+                setattr(target, field, value)
+                changed = True
     return changed

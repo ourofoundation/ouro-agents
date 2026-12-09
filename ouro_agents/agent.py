@@ -114,11 +114,13 @@ from .instructions import effective_text, sync_instructions
 from .managed_settings import (
     REQUIRED_SERVERS,
     apply_models,
+    apply_schedule,
     cached_roles,
     cached_settings,
     clean_roles,
     clean_settings,
     local_model_ids,
+    local_schedule,
     store_roles,
     store_settings,
 )
@@ -281,6 +283,7 @@ class OuroAgent:
         # What the agent's controllers chose for it on Ouro, as last pulled;
         # apply_managed_settings() takes a newer answer once it is running.
         self._local_model_ids = local_model_ids(config)
+        self._local_schedule = local_schedule(config)
         self._managed_settings = cached_settings(config.agent.workspace)
         self._parked_servers: dict[str, tuple[dict, list[dict]]] = {}
         # Controllers and trusted people named on Ouro, added to the config's
@@ -292,6 +295,8 @@ class OuroAgent:
         apply_models(
             config, self._local_model_ids, self._managed_settings.get("models") or {}
         )
+        # Before the scheduler starts, so it registers the schedule from Ouro
+        apply_schedule(config, self._local_schedule, self._managed_settings)
         set_disabled_skills(
             config.agent.workspace, self._managed_settings.get("disabled_skills") or []
         )
@@ -1400,7 +1405,8 @@ class OuroAgent:
         """Take the settings the agent's controllers keep on Ouro.
 
         Models, skills and tool servers follow them from the next run on; a
-        run already going keeps what it started with. Returns True if anything
+        run already going keeps what it started with. A new heartbeat or dream
+        schedule replaces the scheduler's jobs at once. Returns True if anything
         changed.
         """
         settings = clean_settings(raw)
@@ -1418,6 +1424,8 @@ class OuroAgent:
         self.skills = load_startup_skills(self.config)
         self.skill_directory = get_skill_directory(self.config)
         self._park_disabled_servers()
+        if apply_schedule(self.config, self._local_schedule, settings):
+            self.scheduler.reschedule_system_jobs()
         logger.info("Applied settings from Ouro: %s", settings or "none")
         return True
 

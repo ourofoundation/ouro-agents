@@ -382,6 +382,31 @@ class AgentScheduler:
         except Exception:
             logger.debug("Check-in with Ouro failed", exc_info=True)
 
+    def reschedule_system_jobs(self) -> None:
+        """Register the heartbeat and dream again from the agent's config.
+
+        Called when the schedule changes while the agent runs (settings from
+        Ouro). A turned-off one loses its job; a run already going finishes.
+        """
+        if not self._agent or not self._scheduler.running:
+            return
+        config = self._agent.config
+        for job_id in (SYSTEM_HEARTBEAT_ID, SYSTEM_DREAM_ID):
+            if self._scheduler.get_job(job_id):
+                self._scheduler.remove_job(job_id)
+        if config.heartbeat.enabled:
+            self._register_heartbeat(config.heartbeat)
+        if config.dream.enabled:
+            self._register_dream(config.dream)
+        dream = config.dream
+        logger.info(
+            "Schedule changed: heartbeat=%s, dream=%s",
+            f"every {config.heartbeat.every}" if config.heartbeat.enabled else "off",
+            (f"every {dream.every}" if dream.every else f"daily@{dream.at}")
+            if dream.enabled
+            else "off",
+        )
+
     def next_run_times(self) -> dict[str, datetime]:
         """Job id → next fire time for registered jobs (empty before start)."""
         if not self._scheduler.running:

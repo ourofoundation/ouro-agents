@@ -294,3 +294,121 @@ def test_check_in_takes_roles_and_drops_them_when_unclaimed():
     report_status(agent_answering({"kept": True, "settings": {}}))
     report_status(agent_answering({"kept": False}))
     assert seen == [roles, None]
+
+
+def _schedule_config():
+    from ouro_agents.config import DreamConfig, HeartbeatConfig
+
+    return SimpleNamespace(
+        heartbeat=HeartbeatConfig(
+            enabled=True,
+            every="30m",
+            model="m",
+            active_hours={"start": "08:00", "end": "22:00", "timezone": "UTC"},
+        ),
+        dream=DreamConfig(enabled=True, every="12h", at="03:00"),
+    )
+
+
+def test_schedule_settings_are_checked():
+    from ouro_agents.managed_settings import clean_settings
+
+    assert clean_settings(
+        {
+            "heartbeat": {
+                "enabled": False,
+                "every": "2h",
+                "active_hours": {
+                    "start": "07:00",
+                    "end": "19:30",
+                    "timezone": "America/Chicago",
+                    "extra": "x",
+                },
+                "model": "x",
+            },
+            "dream": {"enabled": True, "at": "04:15", "timezone": "Mars/Base"},
+        }
+    ) == {
+        "heartbeat": {
+            "enabled": False,
+            "every": "2h",
+            "active_hours": {
+                "start": "07:00",
+                "end": "19:30",
+                "timezone": "America/Chicago",
+            },
+        },
+        "dream": {"enabled": True, "at": "04:15"},
+    }
+    # Too often, too rare, cron, a bad clock: all dropped
+    for every in ("2m", "25h", "0 * * * *", "1d"):
+        assert clean_settings({"heartbeat": {"every": every}}) == {}
+    assert clean_settings({"dream": {"at": "25:00", "enabled": "yes"}}) == {}
+    assert clean_settings({"heartbeat": {"active_hours": None}}) == {
+        "heartbeat": {"active_hours": None}
+    }
+
+
+def test_schedule_from_ouro_replaces_the_config_and_goes_back():
+    from ouro_agents.managed_settings import apply_schedule, local_schedule
+
+    config = _schedule_config()
+    local = local_schedule(config)
+    managed = {
+        "heartbeat": {"every": "1h", "active_hours": None},
+        "dream": {"enabled": False, "at": "05:00"},
+    }
+    assert apply_schedule(config, local, managed)
+    assert config.heartbeat.every == "1h"
+    assert config.heartbeat.active_hours is None
+    assert config.heartbeat.enabled is True
+    assert config.dream.enabled is False
+    assert config.dream.at == "05:00"
+    # A dream time from Ouro means daily at that time
+    assert config.dream.every is None
+    assert not apply_schedule(config, local, managed)
+
+    assert apply_schedule(config, local, {})
+    assert config.heartbeat.every == "30m"
+    assert config.heartbeat.active_hours == {
+        "start": "08:00",
+        "end": "22:00",
+        "timezone": "UTC",
+    }
+    assert config.dream.enabled is True
+    assert config.dream.every == "12h"
+
+
+def test_scheduler_drops_and_adds_jobs_when_the_schedule_changes():
+    import asyncio
+
+    from ouro_agents.scheduler import SYSTEM_DREAM_ID, AgentScheduler
+
+    async def run(tmp):
+        config = _schedule_config()
+        agent = SimpleNamespace(config=config)
+        scheduler = AgentScheduler(tmp)
+        scheduler._agent = agent
+        scheduler._register_heartbeat(config.heartbeat)
+        scheduler._register_dream(config.dream)
+        scheduler._scheduler.start()
+        try:
+            config.heartbeat.enabled = False
+            config.dream.every = None
+            config.dream.at = "05:00"
+            scheduler.reschedule_system_jobs()
+            jobs = {job.id: job for job in scheduler._scheduler.get_jobs()}
+            assert SYSTEM_HEARTBEAT_ID not in jobs
+            assert jobs[SYSTEM_DREAM_ID].next_run_time.strftime("%H:%M") == "05:00"
+
+            config.heartbeat.enabled = True
+            scheduler.reschedule_system_jobs()
+            assert scheduler._scheduler.get_job(SYSTEM_HEARTBEAT_ID)
+        finally:
+            scheduler.stop()
+
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        asyncio.run(run(Path(tmp) / "tasks.json"))

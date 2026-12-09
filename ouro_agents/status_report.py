@@ -208,6 +208,8 @@ def build_status(agent: Any) -> dict[str, Any]:
         "local_models": {
             tier: model_id for tier, model_id in local_tiers.items() if model_id
         },
+        # Its own schedule, so a controller can see what a change replaces
+        "local_schedule": getattr(agent, "_local_schedule", None),
         # Who its own config names, so Ouro can show them beside its own list
         "local_roles": _local_roles(config),
         "skills": _skills(config),
