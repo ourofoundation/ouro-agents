@@ -54,3 +54,16 @@ def test_unknown_keys_and_required_fields_are_kept():
         inputs,
     )
     assert cleaned == {"id": "/null", "extra": "/null"}
+
+
+def test_empty_string_dropped_on_optional_enum():
+    cleaned = _omit_nullable_sentinels(
+        {"visibility": "", "query": "", "sort": "recent"},
+        {
+            "visibility": {"type": "string", "enum": ["public", "private"], "nullable": True},
+            "query": {"type": "string", "nullable": True},
+            "sort": {"type": "string", "enum": ["recent", "relevance"], "nullable": True},
+        },
+    )
+
+    assert cleaned == {"query": "", "sort": "recent"}

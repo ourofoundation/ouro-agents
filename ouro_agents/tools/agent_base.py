@@ -216,8 +216,40 @@ def _omit_nullable_sentinels(arguments: dict, inputs: dict) -> dict:
             continue
         if _is_nullable_null_sentinel(value, schema.get("type", "any")):
             continue
+        # "" for an optional enum (visibility, currency...) means "left out".
+        enum = schema.get("enum")
+        if value == "" and isinstance(enum, list) and "" not in enum:
+            continue
         cleaned[key] = value
     return cleaned
+
+
+# A key with no value before the next key or the closing brace, e.g.
+# {"price": , "attribution": } — weaker models emit this for optional params
+# they mean to leave out.
+_EMPTY_VALUE_BEFORE_COMMA_RE = re.compile(r'"[A-Za-z_][A-Za-z0-9_]*"\s*:\s*,\s*')
+_EMPTY_VALUE_BEFORE_BRACE_RE = re.compile(
+    r'(?:,\s*)?"[A-Za-z_][A-Za-z0-9_]*"\s*:\s*(?=\})'
+)
+
+
+def _repair_tool_arguments_json(arguments):
+    """Parse tool-call JSON, dropping keys the model left without a value.
+
+    Returns a dict when the text parses (as is or after dropping empty
+    values), otherwise the original value unchanged.
+    """
+    if not isinstance(arguments, str):
+        return arguments
+    parsed = parse_json_if_needed(arguments)
+    if isinstance(parsed, dict):
+        return parsed
+    repaired = _EMPTY_VALUE_BEFORE_COMMA_RE.sub("", arguments)
+    repaired = _EMPTY_VALUE_BEFORE_BRACE_RE.sub("", repaired)
+    if repaired == arguments:
+        return arguments
+    parsed = parse_json_if_needed(repaired)
+    return parsed if isinstance(parsed, dict) else arguments
 
 
 def _format_recovered_thought(value) -> str:
@@ -1538,6 +1570,7 @@ class SanitizedToolCallingAgent(ToolCallingAgent):
 
     def execute_tool_call(self, tool_name, arguments):
         self._raise_if_cancelled()
+        arguments = _repair_tool_arguments_json(arguments)
         if isinstance(arguments, dict):
             available_tools = {**self.tools, **self.managed_agents}
             tool_obj = available_tools.get(tool_name)

@@ -145,12 +145,24 @@ async def _list_tools(session: ClientSession) -> list[MCPToolSpec]:
 
 
 def _tool_inputs(input_schema: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """smolagents requires a ``type`` and ``description`` on every input."""
+    """Convert an MCP input schema into smolagents ``inputs``.
+
+    smolagents requires a ``type`` and ``description`` on every input, and
+    treats every input without ``nullable: True`` as required — both when it
+    validates a call and in the JSON schema it sends the model. MCP servers
+    mark optional params by leaving them out of ``required`` (ouro-mcp emits
+    a plain ``{"type": "string"}`` with no null branch or default), so those
+    must become nullable here or the model is told to fill in every param.
+    """
     schema = jsonref.replace_refs(input_schema, proxies=False)
-    return {
-        name: {"type": "string", "description": "see tool description", **prop}
-        for name, prop in schema.get("properties", {}).items()
-    }
+    required = set(schema.get("required") or [])
+    inputs: dict[str, dict[str, Any]] = {}
+    for name, prop in schema.get("properties", {}).items():
+        spec = {"type": "string", "description": "see tool description", **prop}
+        if name not in required:
+            spec["nullable"] = True
+        inputs[name] = spec
+    return inputs
 
 
 def _tool_output(tool_name: str, result: CallToolResult) -> Any:
