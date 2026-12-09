@@ -55,6 +55,20 @@ class RunStepRecord:
     duration_s: Optional[float] = None
 
 
+def capture_run_steps(inner_agent: Any, cfg: Any) -> list[RunStepRecord]:
+    """An inner agent's steps as the run log keeps them (``run_log`` config)."""
+    from .utils.conversation import extract_run_steps
+
+    cap = cfg.max_observation_chars if cfg.capture_observations else 0
+    steps = extract_run_steps(inner_agent, max_observation_chars=cap)
+    for step in steps:
+        if not cfg.capture_observations:
+            step.observations = None
+        if not cfg.capture_reasoning:
+            step.reasoning = None
+    return steps
+
+
 @dataclass
 class RunRecord:
     """A single agent run. Built up incrementally over the run lifecycle."""
@@ -115,8 +129,8 @@ class RunRecord:
     # when a run errors mid-flight. Never persisted.
     _agent: Any = field(default=None, repr=False, compare=False)
     _model_obj: Any = field(default=None, repr=False, compare=False)
-    # Sends the run to Ouro while it runs (run_report.LiveRun), if followed
-    _live: Any = field(default=None, repr=False, compare=False)
+    # Sends the run to Ouro (run_report.RunSender), if it is sent
+    _sender: Any = field(default=None, repr=False, compare=False)
 
     # ---- lifecycle helpers -------------------------------------------------
 

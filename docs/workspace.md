@@ -85,13 +85,13 @@ Once the agent has an owner on Ouro (`ouro-agents claim`), its owner and
 controllers can keep `SOUL.md` and `HEARTBEAT.md` on Ouro instead, on the
 agent's page under Instructions. Each is a post only they can edit.
 
-When it starts and before every heartbeat the agent reports its own two
-files and asks for the managed ones. A managed document replaces the local
-file for as long as it stays managed; the local file is left as it is, and
-the agent goes back to it when its controllers stop managing the document. The
-last answer is cached in `protected/instructions/`, so the agent keeps a
-managed document across restarts while Ouro is unreachable. A managed
-heartbeat takes priority over a `HEARTBEAT` doc in the team doc store.
+At every check-in (below) the agent reports its own two files and gets back
+the managed ones. A managed document replaces the local file for as long as it
+stays managed; the local file is left as it is, and the agent goes back to it
+when its controllers stop managing the document. The last answer is cached in
+`protected/instructions/`, so the agent keeps a managed document across
+restarts while Ouro is unreachable. A managed heartbeat takes priority over a
+`HEARTBEAT` doc in the team doc store.
 
 ### Skills kept on Ouro
 
@@ -102,52 +102,73 @@ local or built-in skill of the same name. A controller can also write a skill th
 agent has no file for. Ouro holds a skill's description and body; `load`,
 `requires` and `extends` stay with the agent's own file of that name. Removing
 a skill on Ouro puts the local one back, or drops the skill if there is none.
+Skill files are re-sent only when they change, and again once someone starts
+operating the agent.
 
-The agent checks in every five minutes as well as at startup and before each
-heartbeat, so a change on Ouro reaches it within a few minutes. Skill files are
-re-sent only when they change.
+### Checking in with Ouro
 
-### What the agent reports to Ouro
+Only the serving process (`ouro-agents serve`) checks in; CLI commands run on
+what it last cached and never report. It checks in at startup, before and after
+every heartbeat, after a dream, every five minutes, and at once when Ouro sends
+the `agent.config` event (a controller changed something), with one call,
+`POST /agents/check-in` (`ouro_agents/ouro_control.py`). The call carries:
 
-An operated agent also tells its owner and controllers how it is set up, so they
-can see it on the agent's page: the heartbeat schedule and when it next runs
-(the next tick inside the active hours), planning and dream cadence, scheduled
-task names and next runs, model ids, skill names and descriptions, and the
-names of its tool servers. It reports at startup, before and after every
-heartbeat, after a dream, and every five minutes in between
-(`POST /agents/status`, see `ouro_agents/status_report.py`).
+- **status**, how the agent is set up, for its owner and controllers to see on
+  its page (`ouro_agents/ouro_status.py`): the heartbeat schedule and when it
+  next runs (the next tick inside the active hours), planning and dream cadence,
+  scheduled task names and next runs, model ids, skill names and descriptions,
+  the names of its tool servers, what its own config says about models,
+  schedule and roles, and its config file as written, with `${VAR}`
+  placeholders, env blocks and anything that looks like a key or token blanked
+  (`ouro_agents/redact.py`). The config is left out when the report would be
+  too big. Ouro only shows the report and never acts on it.
+- **documents**, its own soul, heartbeat and skill files (above).
 
-Ouro only shows the report and never acts on it. No prompts, env values, keys
-or file contents are sent, and an agent nobody operates reports nothing.
+The answer carries the documents, settings and roles its controllers keep for
+it, and the version of their latest change. Once the agent has applied all of
+it, it reports that version as `applied_config_version`, so the page can show
+the change as applied. An agent nobody operates gets nothing back and runs on
+its own config.
 
 ### Settings the controllers choose on Ouro
 
-Each report is answered with the settings the agent's owner and controllers keep
-for it on Ouro, which the agent applies on top of its local config from the
-next run on (`ouro_agents/managed_settings.py`). They can do three things:
+The settings apply on top of the local config from the next run on
+(`ouro_agents/ouro_settings.py`). They can:
 
 - run a model tier (`strong`, `mid`, `light`) on a different model id
 - turn off skills the agent already has
 - turn off tool servers the agent already has (never `ouro`)
+- turn the heartbeat on or off, and set how often it runs and its active hours
+- turn the dream on or off, and set the time of day it runs
 
 They can't add a tool server, a command, an env var or a skill: those stay in
 `config.json` and the workspace. The agent checks what Ouro sends and drops
-anything else. The last answer is cached in `protected/settings.json`, so it
-survives a restart while Ouro is unreachable, and removing a setting on Ouro
-puts the local config back. A changed model is paid for with the agent's own
-provider key.
+anything else. The last answer is cached in `protected/settings.json` once the
+agent runs on it, so it survives a restart while Ouro is unreachable, and
+removing a setting on Ouro puts the local config back. A changed model is paid
+for with the agent's own provider key.
 
 ### Controllers and trusted people named on Ouro
 
 The same answer carries who holds a role on the agent: `controllers` (the
 owner, or the owning organization's admins, plus the people the owner made
 controllers) and `trusted`. The agent adds those user ids to the
-`security.controllers` and `security.trusted` it resolved from its own config
-(`OuroAgent.apply_ouro_roles`), so someone who manages the agent on Ouro is
-also someone the agent takes instructions from. Ouro's list only adds: it
-can't remove a name the config has. A role taken away on Ouro is gone at the
-next check-in, and when the agent is released every role from Ouro goes with
-it. The last answer is cached in `protected/roles.json`.
+`security.controllers` and `security.trusted` it resolved from its own config,
+so someone who manages the agent on Ouro is also someone the agent takes
+instructions from. Ouro's list only adds: it can't remove a name the config
+has. A role taken away on Ouro is gone at the next check-in, and when the agent
+is released every role from Ouro goes with it. The last answer is cached in
+`protected/roles.json`.
+
+### Runs sent to Ouro
+
+Heartbeat, dream and plan runs, and the subagents they start, go to
+`POST /agents/runs` from `runs.db`, clipped and with secrets masked, so the
+owner and controllers can see what the agent did on its own
+(`ouro_agents/run_report.py`). Chat runs are never sent. A run goes out while it
+runs (each step as it finishes) and again in full when it ends; anything Ouro
+didn't take is retried at the next check-in. `run_log.report_to_ouro` sets how
+much is sent (see [Run logging](./run-logging.md)).
 
 A controller gets every capability, shell and Python included, so the owner
 on Ouro is deciding who can run commands on this machine. Set

@@ -26,7 +26,7 @@ from ouro.models import Quest
 
 from ..config import HeartbeatConfig
 from ..constants import parse_interval_seconds, parse_json_from_llm
-from ..instructions import managed_text
+from ..ouro_control import managed_text
 from ..memory.focus import FOCUS_MEMORY_QUERIES, build_focus_memory_context
 from ..tool_preloads import HEARTBEAT_INBOX, HEARTBEAT_NOTIFICATIONS, merge_preloads
 from .framing import heartbeat_framing_for_kind
@@ -53,8 +53,10 @@ class TickKind(str, Enum):
 # ---------------------------------------------------------------------------
 
 
-def is_within_active_hours(config: HeartbeatConfig) -> bool:
-    """Check if the current time falls within the configured active hours.
+def is_within_active_hours(
+    config: HeartbeatConfig, at: datetime | None = None
+) -> bool:
+    """Check if the current time (or ``at``) falls within the active hours.
 
     Returns True if no active_hours are configured (always active).
     """
@@ -76,7 +78,8 @@ def is_within_active_hours(config: HeartbeatConfig) -> bool:
         logger.warning("Invalid timezone %s, treating as always active", tz_str)
         return True
 
-    now = datetime.now(tz) if tz else datetime.now().astimezone()
+    now = at or datetime.now(timezone.utc)
+    now = now.astimezone(tz) if tz else now.astimezone()
     start = datetime.strptime(start_str, "%H:%M").time()
     end = datetime.strptime(end_str, "%H:%M").time()
 
@@ -250,7 +253,7 @@ def _load_playbook(
     """
     if doc_name == "HEARTBEAT":
         managed = managed_text(agent.config.agent.workspace, "heartbeat")
-        if managed and managed.strip():
+        if managed:
             return managed
     playbook = None
     if heartbeat_doc_store:

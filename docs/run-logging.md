@@ -87,6 +87,7 @@ Under `run_log` in `config.json` (all optional — defaults shown):
   "capture_observations": true,
   "max_observation_chars": 0,   // 0 = keep full observations
   "capture_subagent_runs": true,
+  "report_to_ouro": "live",     // live | steps | summary | off
 
   "expose_to_agent": true,           // give the agent recall tools
   "agent_default_scope": "team",     // team | conversation | all
@@ -97,6 +98,15 @@ Under `run_log` in `config.json` (all optional — defaults shown):
 
 Set `enabled: false` for a no-op store (no DB file is created). Writes are
 best-effort: a logging failure never breaks a run.
+
+`report_to_ouro` sends heartbeat, dream and plan runs, and the subagents they
+start, to the agent's owner and controllers on Ouro (`POST /agents/runs`, see
+`ouro_agents/run_report.py`) once someone operates the agent: `live` also sends
+a run step by step while it runs, `steps` sends finished runs with their steps,
+`summary` sends finished runs without steps, and `off` sends nothing. Text is
+clipped and anything that looks like a secret is masked first. Chat runs are
+never sent. Runs Ouro kept are recorded in the `ouro_run_uploads` table and not
+sent again; the first time, runs from the last 14 days are sent.
 
 ## Browsing runs from the CLI
 

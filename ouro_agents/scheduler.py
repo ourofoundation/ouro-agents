@@ -358,43 +358,19 @@ class AgentScheduler:
             self._scheduler.shutdown(wait=False)
             logger.info("Scheduler stopped")
 
-    async def report_status(self) -> None:
-        """Tell the agent's controllers on Ouro how it is set up and when it next runs."""
-        if not self._agent:
-            return
-        try:
-            from .status_report import report_status
-
-            await asyncio.to_thread(report_status, self._agent)
-        except Exception:
-            logger.debug("Status report failed", exc_info=True)
-        await self.report_runs()
-
-    async def report_runs(self) -> None:
-        """Send heartbeat, dream and plan runs Ouro doesn't have yet."""
-        if not self._agent:
-            return
-        try:
-            from .run_report import report_runs
-
-            await asyncio.to_thread(report_runs, self._agent)
-        except Exception:
-            logger.debug("Sending runs failed", exc_info=True)
-
     async def check_in(self) -> None:
-        """Pull what the agent's controllers keep on Ouro, and report to them.
+        """Report to the agent's controllers on Ouro and take what they keep
+        there (see ``OuroControl.check_in``), then send runs Ouro lacks.
 
-        Soul, heartbeat, skills and settings changed there reach the agent
-        within a few minutes instead of at its next heartbeat. Runs it hasn't
-        sent yet go out too.
+        Only the serving process checks in, so a CLI run never replaces the
+        report. Changes on Ouro reach the agent within a few minutes, or at
+        once when Ouro sends the ``agent.config`` event.
         """
-        if not self._agent:
-            return
         try:
-            await asyncio.to_thread(self._agent.refresh_instructions)
+            if self._agent:
+                await asyncio.to_thread(self._agent.control.check_in)
         except Exception:
             logger.debug("Check-in with Ouro failed", exc_info=True)
-        await self.report_runs()
 
     def reschedule_system_jobs(self) -> None:
         """Register the heartbeat and dream again from the agent's config.
@@ -540,6 +516,8 @@ class AgentScheduler:
             from .display import get_display
 
             server_module.last_heartbeat = datetime.now(timezone.utc)
+            # Instructions and settings changed on Ouro apply to this heartbeat
+            await self.check_in()
             await self._agent.heartbeat()
             get_display().flush_pending_run_summary()
             
@@ -551,7 +529,7 @@ class AgentScheduler:
         except Exception:
             logger.exception("Heartbeat failed")
         finally:
-            await self.report_status()
+            await self.check_in()
 
     def _register_dream(self, dream_config) -> None:
         heartbeat_hours = (
@@ -617,7 +595,7 @@ class AgentScheduler:
         except Exception:
             logger.exception("Dream cycle failed")
         finally:
-            await self.report_status()
+            await self.check_in()
 
 
     async def _execute_task(self, task_id: str) -> None:

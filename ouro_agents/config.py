@@ -1003,14 +1003,17 @@ class RunLogConfig(BaseModel):
 
     # Send heartbeat, dream and plan runs (and their subagents) to the agent's
     # owner and controllers on Ouro, clipped and with secrets masked. Chat runs
-    # are never sent. ``report_steps: false`` sends only each run's summary.
-    report_to_ouro: bool = True
-    report_steps: bool = True
-    # How far back to send runs the first time (the rest stay local)
-    report_backfill_days: int = 14
-    # While a heartbeat, dream or plan runs, send each step as it finishes so
-    # the agent's page can follow it live (needs report_to_ouro)
-    report_live: bool = True
+    # are never sent. live: also while they run; steps: finished runs with
+    # their steps; summary: finished runs without steps; off: nothing.
+    report_to_ouro: Literal["off", "summary", "steps", "live"] = "live"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _report_level(cls, data: Any) -> Any:
+        level = data.get("report_to_ouro") if isinstance(data, dict) else None
+        if isinstance(level, bool):
+            data = {**data, "report_to_ouro": "live" if level else "off"}
+        return data
 
     # Agent-facing recall tools (recall_runs / get_run_detail).
     expose_to_agent: bool = True

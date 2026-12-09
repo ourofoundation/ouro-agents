@@ -207,7 +207,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     await agent_instance.scheduler.start(agent_instance)
     # Not awaited: startup shouldn't wait on Ouro
-    asyncio.create_task(agent_instance.scheduler.report_status())
+    asyncio.create_task(agent_instance.scheduler.check_in())
     print_startup_summary(config, agent_instance.scheduler, platform=platform)
 
     try:
@@ -1368,16 +1368,6 @@ async def handle_event(request: Request, background_tasks: BackgroundTasks):
         raise
 
 
-async def _pull_config_from_ouro() -> None:
-    if not agent_instance:
-        return
-    try:
-        await asyncio.to_thread(agent_instance.refresh_instructions)
-        logger.info("Pulled changes from Ouro")
-    except Exception:
-        logger.warning("Could not pull changes from Ouro", exc_info=True)
-
-
 async def process_event(body: Dict[str, Any], background_tasks: BackgroundTasks):
     """Route a parsed webhook body: ack, skip, defer, pool, or run."""
     if not agent_instance:
@@ -1391,7 +1381,7 @@ async def process_event(body: Dict[str, Any], background_tasks: BackgroundTasks)
     # it now rather than at the next check-in; the event itself carries
     # nothing, the agent reads the changes with its own key.
     if body.get("event") == "agent.config":
-        background_tasks.add_task(_pull_config_from_ouro)
+        background_tasks.add_task(agent_instance.scheduler.check_in)
         return {"status": "accepted", "event_type": "agent.config"}
 
     try:

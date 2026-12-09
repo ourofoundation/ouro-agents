@@ -1,0 +1,347 @@
+"""The agent's link to its owner and controllers on Ouro.
+
+An agent with an owner on Ouro (see ``ouro-agents claim``) checks in with
+``POST /agents/check-in``: it reports its status (see ``ouro_status``) and its
+own ``SOUL.md``, ``HEARTBEAT.md`` and skill files, and gets back what its
+controllers keep for it there: documents that replace its own files, settings
+over its config (see ``ouro_settings``), who holds a role on it, and the
+version of their latest change. Applying all of it means the agent runs on
+that version, which the next report says.
+
+Only the serving process checks in: at startup, before and after each
+heartbeat, after a dream, every few minutes, and when Ouro sends the
+``agent.config`` event. The agent always asks; Ouro never pushes. Each answer
+is cached under the protected directory, which the agent's own tools can't
+write to, so it survives a restart while Ouro is unreachable. Local files are
+never overwritten.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import threading
+from pathlib import Path
+from typing import Any
+
+from .ouro_settings import (
+    REQUIRED_SERVERS,
+    apply_settings,
+    changed_areas,
+    clean_roles,
+    clean_settings,
+    local_snapshot,
+)
+from .tools.workspace_paths import protected_root
+
+logger = logging.getLogger(__name__)
+
+INSTRUCTION_FILES = {"soul": "SOUL.md", "heartbeat": "HEARTBEAT.md"}
+# A managed skill's name becomes a file name, so it is checked before use
+SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_MAX_MANAGED_SKILLS = 100
+# The database refuses a status over 60,000 characters
+_MAX_STATUS_CHARS = 55_000
+
+
+# -- Calls and cache files -----------------------------------------------------
+
+
+def call(ouro: Any, path: str, body: dict[str, Any]) -> Any:
+    """POST ``body`` to Ouro and return the answer's ``data``.
+
+    Raises ``RuntimeError`` with Ouro's message when there is no answer.
+    """
+    if ouro is None:
+        raise RuntimeError("no Ouro client (OURO_API_KEY not set)")
+    response = ouro.client.post(path, json=body)
+    try:
+        answer = response.json()
+    except ValueError:
+        answer = None
+    error = answer.get("error") if isinstance(answer, dict) else None
+    if not response.is_success or error or not isinstance(answer, dict):
+        message = error.get("message") if isinstance(error, dict) else error
+        raise RuntimeError(str(message or response.status_code))
+    return answer.get("data")
+
+
+def _store(path: Path, text: str | None) -> bool:
+    """Write ``text`` atomically, or remove the file for None. True if it changed."""
+    old = path.read_text() if path.exists() else None
+    if old == text:
+        return False
+    if text is None:
+        path.unlink()
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(text)
+        tmp.replace(path)
+    return True
+
+
+def _store_json(path: Path, value: Any) -> None:
+    _store(path, json.dumps(value, indent=2, sort_keys=True) if value else None)
+
+
+def _load_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text()) if path.exists() else {}
+    except (OSError, ValueError):
+        return {}
+
+
+# -- Documents ---------------------------------------------------------------
+
+
+def _managed_path(workspace: Path | str, kind: str) -> Path:
+    return protected_root(workspace) / "instructions" / INSTRUCTION_FILES[kind]
+
+
+def managed_text(workspace: Path | str, kind: str) -> str | None:
+    """The document as the agent's controllers keep it on Ouro, if they do."""
+    path = _managed_path(workspace, kind)
+    try:
+        text = path.read_text() if path.exists() else None
+    except OSError:
+        return None
+    return text if text and text.strip() else None
+
+
+def effective_text(workspace: Path | str, kind: str) -> str:
+    """The document the agent runs on: the managed one, else its own file."""
+    path = Path(workspace) / INSTRUCTION_FILES[kind]
+    local = path.read_text() if path.exists() else ""
+    return managed_text(workspace, kind) or local
+
+
+def local_documents(workspace: Path | str) -> dict[str, Any]:
+    """The agent's own soul, heartbeat and skill files, as Ouro takes them."""
+    from .skills import local_skill_files
+
+    documents: dict[str, Any] = {}
+    for kind, name in INSTRUCTION_FILES.items():
+        path = Path(workspace) / name
+        documents[kind] = path.read_text() if path.exists() else None
+    documents["skills"] = {
+        name: text
+        for name, text in local_skill_files(Path(workspace)).items()
+        if SKILL_NAME_RE.match(name)
+    }
+    return documents
+
+
+def store_documents(workspace: Path | str, documents: Any) -> bool:
+    """Keep the documents Ouro sent and drop the ones it no longer sends.
+
+    True when anything the agent runs on changed.
+    """
+    from .skills import (
+        compose_managed_skill,
+        invalidate_skill_cache,
+        managed_skills_dir,
+    )
+
+    documents = [d for d in documents or [] if isinstance(d, dict)]
+    changed = False
+    for kind in INSTRUCTION_FILES:
+        text = next((d.get("text") for d in documents if d.get("kind") == kind), None)
+        text = text if isinstance(text, str) and text.strip() else None
+        if _store(_managed_path(workspace, kind), text):
+            changed = True
+            state = "now" if text else "no longer"
+            logger.info("%s is %s managed on Ouro", INSTRUCTION_FILES[kind], state)
+
+    skills: dict[str, str] = {}
+    for doc in documents:
+        name, text = doc.get("name"), doc.get("text")
+        if doc.get("kind") != "skill" or len(skills) >= _MAX_MANAGED_SKILLS:
+            continue
+        if (
+            isinstance(name, str)
+            and SKILL_NAME_RE.match(name)
+            and isinstance(text, str)
+            and text.strip()
+        ):
+            description = doc.get("description")
+            skills[name] = compose_managed_skill(
+                Path(workspace),
+                name,
+                description if isinstance(description, str) else "",
+                text,
+            )
+    directory = managed_skills_dir(workspace)
+    existing = {p.stem for p in directory.glob("*.md")} if directory.exists() else set()
+    for name in existing | set(skills):
+        if _store(directory / f"{name}.md", skills.get(name)):
+            changed = True
+            state = "now" if name in skills else "no longer"
+            logger.info("Skill %s is %s managed on Ouro", name, state)
+    if changed:
+        invalidate_skill_cache(Path(workspace))
+    return changed
+
+
+# -- The agent's state on Ouro -------------------------------------------------
+
+
+class OuroControl:
+    """What the agent's controllers on Ouro chose for it, and the check-in.
+
+    Built when the agent starts, from the last answer it cached, and applied
+    over the config before the scheduler registers anything. ``check_in``
+    takes a newer answer; the agent hears what changed through
+    ``agent._on_ouro_change(areas)``.
+    """
+
+    def __init__(self, agent: Any) -> None:
+        from .skills import set_disabled_skills
+
+        self.agent = agent
+        config = agent.config
+        self.workspace = Path(config.agent.workspace)
+        self._root = protected_root(self.workspace)
+        # The local config's own models and schedule, before any setting
+        self.local = local_snapshot(config)
+        self.settings = clean_settings(_load_json(self._root / "settings.json"))
+        self.roles = clean_roles(
+            _load_json(self._root / "roles.json") if config.security.ouro_roles else {}
+        )
+        self.local_actors: tuple[list[str], list[str]] = ([], [])
+        # Whether someone operates the agent on Ouro; runs are only sent then
+        self.operated = False
+        self.applied_version: str | None = None
+        self._skills_digest: str | None = None  # skill files Ouro last kept
+        self._pending: set[str] = set()  # changes the agent hasn't taken yet
+        self._lock = threading.Lock()
+        apply_settings(config, self.local, self.settings)
+        set_disabled_skills(self.workspace, self.settings.get("disabled_skills") or [])
+
+    def disabled_servers(self) -> set[str]:
+        """Tool servers the agent's controllers turned off on Ouro."""
+        return set(self.settings.get("disabled_tools") or []) - REQUIRED_SERVERS
+
+    # -- Roles ---------------------------------------------------------------
+
+    def set_local_actors(self, controllers: list[str], trusted: list[str]) -> None:
+        """The ids the agent's own config names; Ouro's roles add to them."""
+        self.local_actors = (controllers, trusted)
+        self._merge_roles()
+
+    def _merge_roles(self) -> None:
+        security = self.agent.config.security
+        local_controllers, local_trusted = self.local_actors
+        controllers = list(
+            dict.fromkeys([*local_controllers, *self.roles["controllers"]])
+        )
+        security.resolved_controller_ids = controllers
+        security.resolved_trusted_ids = [
+            uid
+            for uid in dict.fromkeys([*local_trusted, *self.roles["trusted"]])
+            if uid not in controllers
+        ]
+
+    def apply_roles(self, raw: Any) -> bool:
+        """Take who holds a role on Ouro. They add to the config's lists and
+        never remove from them. True if anything changed."""
+        if not self.agent.config.security.ouro_roles:
+            return False
+        roles = clean_roles(raw)
+        if roles == self.roles:
+            return False
+        _store_json(self._root / "roles.json", roles if any(roles.values()) else None)
+        self.roles = roles
+        self._merge_roles()
+        logger.info(
+            "Roles from Ouro: %d controller(s), %d trusted",
+            len(roles["controllers"]),
+            len(roles["trusted"]),
+        )
+        return True
+
+    # -- Check-in --------------------------------------------------------------
+
+    def apply(self, answer: dict[str, Any]) -> None:
+        """Take an answer: documents, settings and roles. Raises if the agent
+        couldn't take them; whatever it didn't is tried again next time."""
+        from .skills import set_disabled_skills
+
+        self.apply_roles(answer.get("roles"))
+        changed = set(self._pending)
+        if store_documents(self.workspace, answer.get("documents")):
+            changed.add("documents")
+        settings = clean_settings(answer.get("settings"))
+        areas = changed_areas(self.settings, settings)
+        if areas:
+            apply_settings(self.agent.config, self.local, settings)
+            set_disabled_skills(self.workspace, settings.get("disabled_skills") or [])
+        self._pending = changed | areas
+        if self._pending:
+            self.agent._on_ouro_change(self._pending)
+            self._pending = set()
+        if areas:
+            # Kept only once the agent runs on them, so a failure is retried
+            self.settings = settings
+            _store_json(self._root / "settings.json", settings)
+            logger.info("Applied settings from Ouro: %s", settings or "none")
+
+    def _status(self) -> dict[str, Any]:
+        from .ouro_status import build_status
+
+        status = build_status(self.agent)
+        for drop in ("config", "skills"):
+            size = len(json.dumps(status, ensure_ascii=False, default=str))
+            if size <= _MAX_STATUS_CHARS:
+                break
+            logger.warning("Status report is %d characters; leaving out %s", size, drop)
+            if drop == "config":
+                status.pop("config", None)
+            else:
+                status["skills"] = [
+                    {**s, "description": None} for s in status["skills"]
+                ]
+        return status
+
+    def check_in(self) -> bool:
+        """Report to Ouro and take what the controllers keep there, then send
+        runs Ouro doesn't have yet. True when someone operates the agent.
+        Never raises; a failed check-in leaves everything as it was."""
+        from .run_report import report_runs
+
+        with self._lock:
+            try:
+                self._check_in()
+            except Exception as exc:
+                logger.debug("Check-in with Ouro failed: %s", exc, exc_info=True)
+        report_runs(self.agent)
+        return self.operated
+
+    def _check_in(self) -> None:
+        ouro = self.agent._get_ouro_client()
+        documents = local_documents(self.workspace)
+        skills = documents.pop("skills")
+        digest = hashlib.sha256(json.dumps(skills, sort_keys=True).encode()).hexdigest()
+        if digest != self._skills_digest:
+            # Left out when unchanged since Ouro last kept them
+            documents["skills"] = skills
+        answer = call(
+            ouro, "/agents/check-in", {"status": self._status(), "documents": documents}
+        )
+        answer = answer if isinstance(answer, dict) else {}
+        self.operated = bool(answer.get("kept"))
+        # Not kept: nobody operates the agent, so send them all once someone does
+        self._skills_digest = digest if self.operated else None
+        self.apply(answer)
+
+        version = answer.get("config_version")
+        if (
+            self.operated
+            and isinstance(version, str)
+            and version != self.applied_version
+        ):
+            # Everything up to this version is applied; say so now
+            self.applied_version = version
+            call(ouro, "/agents/check-in", {"status": self._status()})

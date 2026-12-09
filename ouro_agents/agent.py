@@ -93,7 +93,7 @@ from .chat_compaction import (
     run_compaction_locked,
     should_compact,
 )
-from .run_log import ChatTurnRecord, RunLogStore, RunRecord
+from .run_log import ChatTurnRecord, RunLogStore, RunRecord, capture_run_steps
 from .security.policy import Capability, CapabilityEnvelope
 from .security.tool_capabilities import (
     filter_deferred_by_servers,
@@ -107,23 +107,9 @@ from .security.workspace_guard import guard_workspace
 from .skills import (
     get_skill_directory,
     load_startup_skills,
-    set_disabled_skills,
     set_skill_capabilities,
 )
-from .instructions import effective_text, sync_instructions
-from .managed_settings import (
-    REQUIRED_SERVERS,
-    apply_models,
-    apply_schedule,
-    cached_roles,
-    cached_settings,
-    clean_roles,
-    clean_settings,
-    local_model_ids,
-    local_schedule,
-    store_roles,
-    store_settings,
-)
+from .ouro_control import OuroControl, effective_text
 from .soul import build_prompt
 from .subagents.context import SubAgentUsage
 from .subagents.delegate_utils import (
@@ -166,7 +152,6 @@ from .utils.conversation import (
     HISTORY_FETCH_LIMIT,
     append_conversation_turn,
     build_history_steps,
-    extract_run_steps,
     extract_tool_summary,
     format_conversation_turns,
     resolve_conversation_turns,
@@ -179,7 +164,7 @@ from .utils.streaming import IntermediateContentStreamer
 from .uuid_v7 import uuid7_str
 
 if TYPE_CHECKING:
-    from .run_report import LiveRun
+    from .run_report import RunSender
     from .subagents.context import SubAgentContext
 
 logger = logging.getLogger(__name__)
@@ -269,7 +254,7 @@ class OuroAgent:
             guard_workspace(self._workspace, protected_root(self._workspace))
 
         # The copy the agent's controllers keep on Ouro, if it pulled one before;
-        # refresh_instructions() asks Ouro again once the agent is running.
+        # the scheduler's check-in asks Ouro again once the agent is serving.
         self.soul = effective_text(config.agent.workspace, "soul")
         notes_path = config.agent.workspace / "NOTES.md"
         self.notes = notes_path.read_text() if notes_path.exists() else ""
@@ -281,26 +266,10 @@ class OuroAgent:
         set_skill_capabilities(
             config.agent.workspace, self.git_capability.skill_capabilities
         )
-        # What the agent's controllers chose for it on Ouro, as last pulled;
-        # apply_managed_settings() takes a newer answer once it is running.
-        self._local_model_ids = local_model_ids(config)
-        self._local_schedule = local_schedule(config)
-        self._managed_settings = cached_settings(config.agent.workspace)
+        # What the agent's controllers chose for it on Ouro, as last pulled,
+        # applied before the model is built and the scheduler starts
+        self.control = OuroControl(self)
         self._parked_servers: dict[str, tuple[dict, list[dict]]] = {}
-        # Controllers and trusted people named on Ouro, added to the config's
-        self._ouro_roles = (
-            cached_roles(config.agent.workspace)
-            if config.security.ouro_roles
-            else clean_roles({})
-        )
-        apply_models(
-            config, self._local_model_ids, self._managed_settings.get("models") or {}
-        )
-        # Before the scheduler starts, so it registers the schedule from Ouro
-        apply_schedule(config, self._local_schedule, self._managed_settings)
-        set_disabled_skills(
-            config.agent.workspace, self._managed_settings.get("disabled_skills") or []
-        )
         self.skills = load_startup_skills(config)
         self.skill_directory = get_skill_directory(config)
         # Fallback tracker/ledger used when no RunContext is bound (startup
@@ -580,7 +549,6 @@ class OuroAgent:
             len(self.team_registry.team_ids()),
             len(context["controllers"]),
         )
-        self.refresh_instructions()
         if self._mcp_connected:
             self._init_doc_store()
 
@@ -685,8 +653,8 @@ class OuroAgent:
             security.controllers, cache
         )
         trusted_ids, _ = self._resolve_actor_entries(security.trusted, cache)
-        self._local_actor_ids = (controller_ids, trusted_ids)
-        self._merge_ouro_roles()
+        # Ouro's roles add to these (see OuroControl)
+        self.control.set_local_actors(controller_ids, trusted_ids)
         security.controller_username = controller_username
 
         self._save_security_id_cache(cache)
@@ -697,44 +665,6 @@ class OuroAgent:
             len(controller_ids),
             len(trusted_ids),
         )
-
-    def _merge_ouro_roles(self) -> None:
-        """Set the ids the authorization checks read: config plus Ouro."""
-        security = self.config.security
-        local_controllers, local_trusted = getattr(
-            self, "_local_actor_ids", ([], [])
-        )
-        roles = self._ouro_roles
-        controllers = list(dict.fromkeys([*local_controllers, *roles["controllers"]]))
-        trusted = [
-            uid
-            for uid in dict.fromkeys([*local_trusted, *roles["trusted"]])
-            if uid not in controllers
-        ]
-        security.resolved_controller_ids = controllers
-        security.resolved_trusted_ids = trusted
-
-    def apply_ouro_roles(self, raw: object) -> bool:
-        """Take who the owner named on Ouro as controllers and trusted.
-
-        They add to the config's lists and never remove from them. A role
-        taken away on Ouro is gone here at the next check-in. Returns True if
-        anything changed.
-        """
-        if not self.config.security.ouro_roles:
-            return False
-        roles = clean_roles(raw)
-        if roles == self._ouro_roles:
-            return False
-        store_roles(self.config.agent.workspace, roles)
-        self._ouro_roles = roles
-        self._merge_ouro_roles()
-        logger.info(
-            "Roles from Ouro: %d controller(s), %d trusted",
-            len(roles["controllers"]),
-            len(roles["trusted"]),
-        )
-        return True
 
     @staticmethod
     def _looks_like_user_id(value: str) -> bool:
@@ -1388,67 +1318,23 @@ class OuroAgent:
                 return int(spec.context_tokens)
         return 0
 
-    def refresh_instructions(self) -> None:
-        """Pull what the agent's controllers keep on Ouro: soul, heartbeat, settings.
+    def _on_ouro_change(self, changed: set[str]) -> None:
+        """Run on what the agent's controllers changed on Ouro (see OuroControl).
 
-        Called at every check-in, before each heartbeat, and as soon as Ouro
-        says something changed (the ``agent.config`` event). One at a time: a
-        call that arrives during another waits and pulls again after it, so a
-        change saved mid-pull is still picked up.
+        Models, skills, documents and tool servers follow from the next run
+        on; a run already going keeps what it started with. A new heartbeat or
+        dream schedule replaces the scheduler's jobs at once.
         """
-        lock = self.__dict__.setdefault("_refresh_lock", threading.Lock())
-        with lock:
-            self._refresh_instructions_once()
-
-    def _refresh_instructions_once(self) -> None:
-        workspace = self.config.agent.workspace
-        synced = sync_instructions(self._get_ouro_client(), workspace)
-        if synced:
-            self.soul = effective_text(workspace, "soul")
-            # Skills they keep there may have changed too
+        if "models" in changed:
+            self.model = self._build_model(self.config.agent.model)
+        if changed & {"skills", "documents"}:
+            self.soul = effective_text(self.config.agent.workspace, "soul")
             self.skills = load_startup_skills(self.config)
             self.skill_directory = get_skill_directory(self.config)
-        # Report in too, which brings back the settings they chose (model,
-        # skills and tools turned off) before the run that is about to start.
-        # With the documents just pulled, it can also tell Ouro which version
-        # of the controllers' changes it now runs on.
-        from .status_report import report_status
-
-        report_status(self, instructions_synced=synced)
-
-    def apply_managed_settings(self, raw: object) -> bool:
-        """Take the settings the agent's controllers keep on Ouro.
-
-        Models, skills and tool servers follow them from the next run on; a
-        run already going keeps what it started with. A new heartbeat or dream
-        schedule replaces the scheduler's jobs at once. Returns True if anything
-        changed.
-        """
-        settings = clean_settings(raw)
-        if settings == self._managed_settings:
-            return False
-        workspace = self.config.agent.workspace
-        store_settings(workspace, settings)
-        self._managed_settings = settings
-
-        if apply_models(
-            self.config, self._local_model_ids, settings.get("models") or {}
-        ):
-            self.model = self._build_model(self.config.agent.model)
-        set_disabled_skills(workspace, settings.get("disabled_skills") or [])
-        self.skills = load_startup_skills(self.config)
-        self.skill_directory = get_skill_directory(self.config)
-        self._park_disabled_servers()
-        if apply_schedule(self.config, self._local_schedule, settings):
+        if "tools" in changed:
+            self._park_disabled_servers()
+        if "schedule" in changed:
             self.scheduler.reschedule_system_jobs()
-        logger.info("Applied settings from Ouro: %s", settings or "none")
-        return True
-
-    def disabled_servers(self) -> set[str]:
-        """Tool servers the agent's controllers turned off on Ouro."""
-        return set(self._managed_settings.get("disabled_tools") or []) - set(
-            REQUIRED_SERVERS
-        )
 
     def _park_disabled_servers(self) -> None:
         """Take turned-off servers' tools out of the registry; put others back.
@@ -1456,7 +1342,7 @@ class OuroAgent:
         The registry is replaced, not edited, so a run that is reading it
         keeps a consistent view.
         """
-        disabled = self.disabled_servers()
+        disabled = self.control.disabled_servers()
         tools = dict(self._deferred_tools)
         index = list(self._deferred_index)
         for server in [name for name in self._parked_servers if name not in disabled]:
@@ -2819,15 +2705,7 @@ class OuroAgent:
                     pass
             cfg = self.config.run_log
             if cfg.capture_steps and agent is not None:
-                cap = cfg.max_observation_chars if cfg.capture_observations else 0
-                steps = extract_run_steps(agent, max_observation_chars=cap)
-                if not cfg.capture_observations:
-                    for step in steps:
-                        step.observations = None
-                if not cfg.capture_reasoning:
-                    for step in steps:
-                        step.reasoning = None
-                record.set_steps(steps)
+                record.set_steps(capture_run_steps(agent, cfg))
             self._run_log.write(record)
         except Exception:
             logger.warning("Failed to record subagent run", exc_info=True)
@@ -3324,7 +3202,7 @@ class OuroAgent:
         token = kwargs.get("cancellation_token")
         with bind_run_context(run_ctx):
             self._active_runs.register(run_ctx, token or RunCancellationToken())
-            record._live = self._start_live_run(record)
+            record._sender = self._start_run_sender(record)
             try:
                 result = self._run_blocking_inner(record, **kwargs)
                 record.mark_success(result)
@@ -3338,39 +3216,19 @@ class OuroAgent:
             finally:
                 record.finalize_timing(time.monotonic() - started)
                 self._finalize_run_record(record)
-                self._send_finished_run(record)
+                if record._sender is not None:
+                    record._sender.finish()
                 self._active_runs.unregister(run_uid)
 
-    def _start_live_run(self, record: RunRecord) -> Optional["LiveRun"]:
-        """Follow a heartbeat, dream or plan on Ouro while it runs, if operated."""
+    def _start_run_sender(self, record: RunRecord) -> Optional["RunSender"]:
+        """Send a heartbeat, dream or plan to Ouro, live and when it ends."""
         try:
-            from .run_report import LiveRun
+            from .run_report import RunSender
 
-            return LiveRun.start(self, record)
+            return RunSender.start(self, record)
         except Exception:
-            logger.debug("Could not start sending the run live", exc_info=True)
+            logger.debug("Could not start sending the run to Ouro", exc_info=True)
             return None
-
-    def _send_finished_run(self, record: RunRecord) -> None:
-        """Stop the live updates and send the finished run now, in the
-        background, instead of at the next check-in."""
-        live = record._live
-        record._live = None
-        if live is not None:
-            live.finish()
-        from .run_report import REPORTED_MODES, report_runs
-
-        if record.parent_run_id or str(record.mode).lower() not in REPORTED_MODES:
-            return
-        if not getattr(self, "_ouro_operated", False):
-            return
-        threading.Thread(
-            target=report_runs,
-            args=(self,),
-            kwargs={"wait": True},
-            name=f"send-run-{record.run_id}",
-            daemon=True,
-        ).start()
 
     def _run_blocking_inner(
         self,
@@ -3805,9 +3663,9 @@ class OuroAgent:
         # Instead we call observer.on_step_persist from the ActionStep branch of
         # the streaming loop, after _flush_intermediate, to keep the order correct.
         step_callbacks = [step_callback]
-        if record._live is not None:
+        if record._sender is not None:
             # Each finished step goes to Ouro so the run can be followed live
-            step_callbacks.append(record._live.step_callback)
+            step_callbacks.append(record._sender.step_callback)
 
         from .tools.observation_policy import to_observation_policy
 
@@ -4300,15 +4158,7 @@ class OuroAgent:
 
             if cfg.capture_steps and not record.steps and agent is not None:
                 try:
-                    cap = cfg.max_observation_chars if cfg.capture_observations else 0
-                    steps = extract_run_steps(agent, max_observation_chars=cap)
-                    if not cfg.capture_observations:
-                        for step in steps:
-                            step.observations = None
-                    if not cfg.capture_reasoning:
-                        for step in steps:
-                            step.reasoning = None
-                    record.set_steps(steps)
+                    record.set_steps(capture_run_steps(agent, cfg))
                 except Exception:
                     logger.debug("Failed to extract run steps", exc_info=True)
 

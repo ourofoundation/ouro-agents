@@ -222,21 +222,15 @@ def claim(
     The owner makes the code signed in to Ouro. Redeeming it with the agent's
     own API key proves they control the agent. A code works once.
     """
+    from ..ouro_control import call
+
     try:
-        client = get_agent_client()
-        response = client.client.post("/agents/claim", json={"code": code.strip()})
-        body = response.json()
+        data = call(get_agent_client(), "/agents/claim", {"code": code.strip()})
     except Exception as exc:
         typer.echo(f"Claim failed: {exc}")
         raise typer.Exit(1)
 
-    error = body.get("error") if isinstance(body, dict) else None
-    if not response.is_success or error:
-        message = error.get("message") if isinstance(error, dict) else error
-        typer.echo(f"Claim failed: {message or response.status_code}")
-        raise typer.Exit(1)
-
-    owner = (body.get("data") or {}).get("owner") or {}
+    owner = (data or {}).get("owner") or {}
     if owner.get("type") == "organization":
         name = owner.get("display_name") or owner.get("name") or "an organization"
     else:

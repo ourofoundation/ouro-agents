@@ -615,6 +615,7 @@ Durable SQLite logging of every run to `<workspace>/protected/runs.db`.
 | `capture_observations` | `true` | Persist tool results (observations). |
 | `max_observation_chars` | `0` | Truncate observations to this many chars when writing `runs.db`; `0` = keep as stored in memory (typically spill stubs after the observations policy runs). |
 | `capture_subagent_runs` | `true` | Log each subagent as a child run (`parent_run_id`). |
+| `report_to_ouro` | `live` | Send heartbeat, dream and plan runs (and their subagents) to the agent's owner and controllers on Ouro, clipped and with secrets masked, once someone operates it: `live` (also while they run), `steps` (finished runs with steps), `summary` (finished runs without steps) or `off`. `true` / `false` mean `live` / `off`. Chat runs are never sent. |
 | `expose_to_agent` | `true` | Give the agent `recall_runs` / `get_run_detail` tools. |
 | `agent_default_scope` | `team` | Max recall breadth: `team` (+ shared), `conversation`, or `all`. |
 | `agent_max_results` | `10` | Default result cap for `recall_runs`. |
