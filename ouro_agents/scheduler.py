@@ -368,12 +368,25 @@ class AgentScheduler:
             await asyncio.to_thread(report_status, self._agent)
         except Exception:
             logger.debug("Status report failed", exc_info=True)
+        await self.report_runs()
+
+    async def report_runs(self) -> None:
+        """Send heartbeat, dream and plan runs Ouro doesn't have yet."""
+        if not self._agent:
+            return
+        try:
+            from .run_report import report_runs
+
+            await asyncio.to_thread(report_runs, self._agent)
+        except Exception:
+            logger.debug("Sending runs failed", exc_info=True)
 
     async def check_in(self) -> None:
         """Pull what the agent's controllers keep on Ouro, and report to them.
 
         Soul, heartbeat, skills and settings changed there reach the agent
-        within a few minutes instead of at its next heartbeat.
+        within a few minutes instead of at its next heartbeat. Runs it hasn't
+        sent yet go out too.
         """
         if not self._agent:
             return
@@ -381,6 +394,7 @@ class AgentScheduler:
             await asyncio.to_thread(self._agent.refresh_instructions)
         except Exception:
             logger.debug("Check-in with Ouro failed", exc_info=True)
+        await self.report_runs()
 
     def reschedule_system_jobs(self) -> None:
         """Register the heartbeat and dream again from the agent's config.

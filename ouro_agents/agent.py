@@ -1388,18 +1388,32 @@ class OuroAgent:
         return 0
 
     def refresh_instructions(self) -> None:
-        """Pull what the agent's controllers keep on Ouro: soul, heartbeat, settings."""
+        """Pull what the agent's controllers keep on Ouro: soul, heartbeat, settings.
+
+        Called at every check-in, before each heartbeat, and as soon as Ouro
+        says something changed (the ``agent.config`` event). One at a time: a
+        call that arrives during another waits and pulls again after it, so a
+        change saved mid-pull is still picked up.
+        """
+        lock = self.__dict__.setdefault("_refresh_lock", threading.Lock())
+        with lock:
+            self._refresh_instructions_once()
+
+    def _refresh_instructions_once(self) -> None:
         workspace = self.config.agent.workspace
-        if sync_instructions(self._get_ouro_client(), workspace):
+        synced = sync_instructions(self._get_ouro_client(), workspace)
+        if synced:
             self.soul = effective_text(workspace, "soul")
             # Skills they keep there may have changed too
             self.skills = load_startup_skills(self.config)
             self.skill_directory = get_skill_directory(self.config)
         # Report in too, which brings back the settings they chose (model,
-        # skills and tools turned off) before the run that is about to start
+        # skills and tools turned off) before the run that is about to start.
+        # With the documents just pulled, it can also tell Ouro which version
+        # of the controllers' changes it now runs on.
         from .status_report import report_status
 
-        report_status(self)
+        report_status(self, instructions_synced=synced)
 
     def apply_managed_settings(self, raw: object) -> bool:
         """Take the settings the agent's controllers keep on Ouro.

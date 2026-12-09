@@ -14,6 +14,7 @@ The schema has two core run tables plus small controller-workflow tables:
   (model output, reasoning, tool calls, observations, errors, timing).
 - ``controller_questions`` — cross-run controller decisions and resume state.
 - ``action_gate_observations`` — argument-free observe-mode gate hits.
+- ``ouro_run_uploads`` — which runs were already sent to Ouro (``run_report``).
 
 Writes are best-effort: a logging failure must never break a run.
 """
@@ -397,6 +398,12 @@ CREATE TABLE IF NOT EXISTS action_gate_observations (
     tool_name TEXT NOT NULL,
     category TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ouro_run_uploads (
+    run_id TEXT PRIMARY KEY,
+    outcome TEXT NOT NULL,
+    uploaded_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS chat_turns (
@@ -1097,6 +1104,45 @@ class RunLogStore:
                 (run_id,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # ---- reporting runs to Ouro -------------------------------------------
+
+    def runs_for_ouro(
+        self, *, modes: tuple[str, ...], since: str, limit: int = 25
+    ) -> list[dict]:
+        """Finished runs in ``modes`` (and the subagents they started) not yet
+        sent to Ouro, oldest first, started at or after ``since``."""
+        if not self.enabled or self._conn is None or not modes:
+            return []
+        marks = ", ".join("?" for _ in modes)
+        sql = (
+            "SELECT r.* FROM runs r "
+            "LEFT JOIN runs p ON p.run_id = r.parent_run_id "
+            "WHERE r.started_at >= ? "
+            "AND NOT EXISTS (SELECT 1 FROM ouro_run_uploads u WHERE u.run_id = r.run_id) "
+            f"AND (r.mode IN ({marks}) "
+            f"OR (r.mode LIKE 'subagent:%' AND p.mode IN ({marks}))) "
+            "ORDER BY r.started_at ASC LIMIT ?"
+        )
+        params: list[Any] = [since, *modes, *modes, int(limit)]
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def mark_sent_to_ouro(self, run_ids: list[str], outcome: str = "kept") -> None:
+        """Remember runs Ouro kept (or that can never be sent) so they aren't sent again."""
+        if not self.enabled or self._conn is None or self.readonly or not run_ids:
+            return
+        now = _utc_now_iso()
+        try:
+            with self._lock:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO ouro_run_uploads (run_id, outcome, uploaded_at) "
+                    "VALUES (?, ?, ?)",
+                    [(run_id, outcome, now) for run_id in run_ids],
+                )
+                self._conn.commit()
+        except Exception:
+            logger.warning("Failed to record runs sent to Ouro", exc_info=True)
 
     def stats_by_mode(self, *, since: Optional[str] = None) -> list[dict]:
         """Aggregate run counts, cost, tokens, and failures grouped by mode."""

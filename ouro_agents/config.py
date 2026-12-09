@@ -1001,6 +1001,14 @@ class RunLogConfig(BaseModel):
     max_observation_chars: int = 0  # 0 = unlimited (keep everything)
     capture_subagent_runs: bool = True
 
+    # Send heartbeat, dream and plan runs (and their subagents) to the agent's
+    # owner and controllers on Ouro, clipped and with secrets masked. Chat runs
+    # are never sent. ``report_steps: false`` sends only each run's summary.
+    report_to_ouro: bool = True
+    report_steps: bool = True
+    # How far back to send runs the first time (the rest stay local)
+    report_backfill_days: int = 14
+
     # Agent-facing recall tools (recall_runs / get_run_detail).
     expose_to_agent: bool = True
     agent_default_scope: Literal["team", "conversation", "all"] = "team"

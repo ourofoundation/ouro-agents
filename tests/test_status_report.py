@@ -109,6 +109,38 @@ def test_report_is_dropped_quietly():
     assert report_status(agent) is False
 
 
+def test_applied_config_version_only_after_an_instruction_pull():
+    posted: list = []
+    agent = _agent(posted)
+    version = "01a25774-0000-7000-8000-000000000001"
+
+    def post(path, json):
+        posted.append((path, json))
+        return SimpleNamespace(
+            is_success=True,
+            status_code=200,
+            json=lambda: {
+                "data": {"kept": True, "config_version": version},
+                "error": None,
+            },
+        )
+
+    agent._get_ouro_client = lambda: SimpleNamespace(client=SimpleNamespace(post=post))
+
+    # A report without a fresh pull doesn't claim the documents are applied
+    report_status(agent)
+    assert len(posted) == 1
+    assert posted[0][1]["applied_config_version"] is None
+
+    # After a pull it does, and reports once more so the page sees it
+    report_status(agent, instructions_synced=True)
+    assert [p[1]["applied_config_version"] for p in posted[1:]] == [None, version]
+
+    # Nothing new: one report
+    report_status(agent, instructions_synced=True)
+    assert len(posted) == 4
+
+
 def test_build_status_before_the_scheduler_starts():
     agent = _agent([])
     agent.scheduler._scheduler.running = False
@@ -412,3 +444,26 @@ def test_scheduler_drops_and_adds_jobs_when_the_schedule_changes():
 
     with tempfile.TemporaryDirectory() as tmp:
         asyncio.run(run(Path(tmp) / "tasks.json"))
+
+
+def test_config_event_pulls_in_the_background_without_a_run():
+    import asyncio
+    from unittest.mock import MagicMock, patch
+
+    from ouro_agents import server
+
+    fake_agent = MagicMock()
+    background = MagicMock()
+    with (
+        patch.object(server, "agent_instance", fake_agent),
+        patch.object(server, "build_event_run_context") as build,
+    ):
+        result = asyncio.run(
+            server.process_event({"event": "agent.config", "data": {}}, background)
+        )
+        assert result == {"status": "accepted", "event_type": "agent.config"}
+        build.assert_not_called()
+        background.add_task.assert_called_once_with(server._pull_config_from_ouro)
+
+        asyncio.run(server._pull_config_from_ouro())
+    fake_agent.refresh_instructions.assert_called_once()

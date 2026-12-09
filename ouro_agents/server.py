@@ -1368,6 +1368,16 @@ async def handle_event(request: Request, background_tasks: BackgroundTasks):
         raise
 
 
+async def _pull_config_from_ouro() -> None:
+    if not agent_instance:
+        return
+    try:
+        await asyncio.to_thread(agent_instance.refresh_instructions)
+        logger.info("Pulled changes from Ouro")
+    except Exception:
+        logger.warning("Could not pull changes from Ouro", exc_info=True)
+
+
 async def process_event(body: Dict[str, Any], background_tasks: BackgroundTasks):
     """Route a parsed webhook body: ack, skip, defer, pool, or run."""
     if not agent_instance:
@@ -1376,6 +1386,13 @@ async def process_event(body: Dict[str, Any], background_tasks: BackgroundTasks)
     # "Send test event" from Ouro's webhook settings: acknowledge without running.
     if body.get("event") == "ping":
         return {"status": "accepted", "event_type": "ping"}
+
+    # Control event: the agent's controllers changed its setup on Ouro. Pull
+    # it now rather than at the next check-in; the event itself carries
+    # nothing, the agent reads the changes with its own key.
+    if body.get("event") == "agent.config":
+        background_tasks.add_task(_pull_config_from_ouro)
+        return {"status": "accepted", "event_type": "agent.config"}
 
     try:
         event_data = body.get("data", {}) or {}

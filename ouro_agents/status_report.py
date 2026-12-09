@@ -170,6 +170,8 @@ def build_status(agent: Any) -> dict[str, Any]:
         "harness": "ouro-agents",
         "version": _harness_version(),
         "started_at": _iso(PROCESS_STARTED_AT),
+        # The newest change its controllers made on Ouro that it has applied
+        "applied_config_version": getattr(agent, "_applied_config_version", None),
         "heartbeat": {
             "enabled": bool(heartbeat.enabled),
             "every": heartbeat.every,
@@ -237,28 +239,43 @@ def _local_roles(config: Any) -> dict[str, Any]:
     }
 
 
-def report_status(agent: Any) -> bool:
+def report_status(agent: Any, *, instructions_synced: bool = False) -> bool:
     """Send the report to Ouro and take back the controllers' settings.
 
     True when Ouro kept the report. If the settings changed what the agent
-    runs on, it reports once more so Ouro shows them as applied.
+    runs on, it reports once more so Ouro shows them as applied. Right after
+    an instruction pull (``instructions_synced``) the agent has everything its
+    controllers changed up to the version in Ouro's answer, and says so.
     """
     data = _post_status(agent)
     if data is None:
         return False
     kept = bool(data.get("kept"))
+    # Runs are only sent to an Ouro where someone operates the agent
+    agent._ouro_operated = kept
     # An agent nobody operates on Ouro has no one there to take roles from
     if hasattr(agent, "apply_ouro_roles") and (not kept or "roles" in data):
         try:
             agent.apply_ouro_roles(data.get("roles") if kept else None)
         except Exception:
             logger.warning("Could not apply roles from Ouro", exc_info=True)
+    report_again = False
     if kept and hasattr(agent, "apply_managed_settings"):
         try:
-            if agent.apply_managed_settings(data.get("settings")):
-                _post_status(agent)
+            report_again = bool(agent.apply_managed_settings(data.get("settings")))
         except Exception:
             logger.warning("Could not apply settings from Ouro", exc_info=True)
+    version = data.get("config_version")
+    if (
+        kept
+        and instructions_synced
+        and isinstance(version, str)
+        and version != getattr(agent, "_applied_config_version", None)
+    ):
+        agent._applied_config_version = version
+        report_again = True
+    if report_again:
+        _post_status(agent)
     return kept
 
 
