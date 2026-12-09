@@ -18,6 +18,8 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .config_snapshot import agent_config_snapshot
+
 logger = logging.getLogger(__name__)
 
 PROCESS_STARTED_AT = datetime.now(timezone.utc)
@@ -215,6 +217,8 @@ def build_status(agent: Any) -> dict[str, Any]:
         # Who its own config names, so Ouro can show them beside its own list
         "local_roles": _local_roles(config),
         "skills": _skills(config),
+        # Its config file, secrets blanked, so Ouro can keep its history
+        "config": agent_config_snapshot(agent),
         "tool_servers": [
             {
                 "name": server.name,
