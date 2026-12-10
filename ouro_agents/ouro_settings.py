@@ -9,11 +9,21 @@ Settings sit on top of the local config and can do exactly these things:
 - turn the heartbeat's curiosity window on or off, and set how many of the
   day's last beats it takes
 - turn the dream on or off, and set the time of day it runs
+- keep tool servers (``tool_servers``): one reached by URL or started with a
+  command on the agent's machine. One named like a server in the config file
+  takes its place; any other is added. ``removed_tools`` takes a config
+  file's server away. Headers, env values and arguments name variables as
+  ``${NAME}`` instead of holding credentials.
 
-Nothing here can add a tool server, a command, an env var or a skill: those
-live only in the agent's own config and workspace. Whatever Ouro sends is
-checked again here, and anything else is dropped. Removing a setting on Ouro
-puts the local config back.
+Variables are values the controllers give the agent by name (an API key, a
+token). They fill those ``${NAME}`` and are set in the agent's environment,
+where they never replace a variable the machine already sets.
+
+A server with a command runs as the agent's user, outside the sandbox, so
+controllers on Ouro can run programs on this machine. ``security.ouro_tools:
+false`` refuses servers and variables from Ouro altogether. Whatever Ouro sends is checked
+again here, and anything else is dropped. Removing a setting on Ouro puts the
+local config back.
 
 Roles are who Ouro says may control the agent (``controllers``) and who it
 should trust; they add to ``security.controllers`` / ``security.trusted``.
@@ -36,6 +46,32 @@ _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 _CLOCK_RE = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 _EVERY_RE = re.compile(r"^([1-9][0-9]{0,3})([mh])$")
 _MAX_ITEMS = 200
+_SERVER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+# https anywhere, http only on the agent's own machine; no user:password@
+_SERVER_URL_RE = re.compile(
+    r"^(https://[^/\s@?#]+|http://(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?)"
+    r"([/?#]\S*)?$"
+)
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+VARIABLE_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+VARIABLE_REF_RE = re.compile(r"\$\{([A-Z][A-Z0-9_]{0,63})\}")
+_MAX_SERVERS = 20
+_MAX_HEADERS = 10
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_MAX_ENV = 20
+_MAX_ARGS = 30
+_MAX_VARIABLES = 50
+_MAX_VARIABLE_CHARS = 8000
+# Names the machine or the harness already gives a meaning to
+_RESERVED_VARIABLE_RE = re.compile(
+    r"^(OURO_|LD_|DYLD_|PYTHON|GIT_CONFIG|DOCKER_|CONTAINER|XDG_|LC_)"
+)
+_RESERVED_VARIABLES = frozenset(
+    "PATH HOME USER LOGNAME SHELL LANG TMPDIR IFS ENV BASH_ENV ENV_FILE "
+    "WORKSPACE_ROOT WORKSPACE_MOUNT NODE_OPTIONS HTTP_PROXY HTTPS_PROXY "
+    "ALL_PROXY NO_PROXY SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE "
+    "CURL_CA_BUNDLE".split()
+)
 # A heartbeat from Ouro runs every 5 minutes at the most, once a day at the least
 _HEARTBEAT_MINUTES = (5, 24 * 60)
 # The curiosity window takes at most this many of the day's last heartbeats
@@ -58,6 +94,8 @@ SETTING_AREAS = {
     "models": "models",
     "disabled_skills": "skills",
     "disabled_tools": "tools",
+    "tool_servers": "servers",
+    "removed_tools": "servers",
     "heartbeat": "schedule",
     "dream": "schedule",
 }
@@ -139,6 +177,106 @@ def _clean_schedule(raw: Any, kind: str) -> dict[str, Any]:
     return {k: v for k, v in clean.items() if v is not None or k == "active_hours"}
 
 
+def _line(value: Any, limit: int = 500) -> bool:
+    """A one-line string of at most ``limit`` characters."""
+    return (
+        isinstance(value, str)
+        and len(value) <= limit
+        and "\n" not in value
+        and "\r" not in value
+        and "\x00" not in value
+    )
+
+
+def _pairs(raw: Any, name_re: re.Pattern[str], limit: int) -> dict[str, str]:
+    """A name → one-line value map with well-formed names."""
+    pairs = {
+        key: value
+        for key, value in (raw.items() if isinstance(raw, dict) else ())
+        if isinstance(key, str) and name_re.match(key) and _line(value)
+    }
+    return dict(list(pairs.items())[:limit])
+
+
+def _clean_tool_servers(raw: Any) -> dict[str, dict[str, Any]]:
+    """Tool servers by name: ``{"url", "headers"?}`` for one reached by URL or
+    ``{"command", "args"?, "env"?}`` for one started here, each with an
+    optional ``"description"``."""
+    servers: dict[str, dict[str, Any]] = {}
+    for name, spec in raw.items() if isinstance(raw, dict) else ():
+        if len(servers) >= _MAX_SERVERS:
+            break
+        if (
+            not isinstance(name, str)
+            or not _SERVER_NAME_RE.match(name)
+            or name in REQUIRED_SERVERS
+            or not isinstance(spec, dict)
+        ):
+            continue
+        url, command = spec.get("url"), spec.get("command")
+        server: dict[str, Any]
+        if isinstance(url, str) and len(url) <= 500 and _SERVER_URL_RE.match(url):
+            if command is not None:
+                continue
+            server = {"url": url}
+            headers = _pairs(spec.get("headers"), _HEADER_NAME_RE, _MAX_HEADERS)
+            if headers:
+                server["headers"] = headers
+        elif _line(command, 300) and command.strip() and url is None:
+            server = {"command": command.strip()}
+            args = spec.get("args")
+            if isinstance(args, list) and args:
+                if len(args) > _MAX_ARGS or not all(_line(a) for a in args):
+                    continue
+                server["args"] = list(args)
+            env = _pairs(spec.get("env"), _ENV_NAME_RE, _MAX_ENV)
+            if env:
+                server["env"] = env
+        else:
+            continue
+        description = spec.get("description")
+        if isinstance(description, str) and description.strip():
+            server["description"] = " ".join(description.split())[:300]
+        servers[name] = server
+    return servers
+
+
+def is_reserved_variable(name: str) -> bool:
+    return name in _RESERVED_VARIABLES or bool(_RESERVED_VARIABLE_RE.match(name))
+
+
+def clean_variables(raw: Any) -> dict[str, str]:
+    """Variables by name, without the ones the machine keeps for itself."""
+    variables: dict[str, str] = {}
+    for name, value in raw.items() if isinstance(raw, dict) else ():
+        if len(variables) >= _MAX_VARIABLES:
+            break
+        if (
+            isinstance(name, str)
+            and VARIABLE_NAME_RE.match(name)
+            and not is_reserved_variable(name)
+            and isinstance(value, str)
+            and value
+            and len(value) <= _MAX_VARIABLE_CHARS
+        ):
+            variables[name] = value
+    return variables
+
+
+def fill(text: str, values: Any) -> tuple[str, list[str]]:
+    """``text`` with each ``${NAME}`` filled from ``values``, and the names
+    that have no value there."""
+    missing: list[str] = []
+
+    def value_of(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name not in values and name not in missing:
+            missing.append(name)
+        return values.get(name, "")
+
+    return VARIABLE_REF_RE.sub(value_of, text), missing
+
+
 def clean_settings(raw: Any) -> dict[str, Any]:
     """Keep only what a controller is allowed to set; drop everything else."""
     if not isinstance(raw, dict):
@@ -156,6 +294,12 @@ def clean_settings(raw: Any) -> dict[str, Any]:
         "disabled_tools": [
             name
             for name in _unique(raw.get("disabled_tools"), _NAME_RE)
+            if name not in REQUIRED_SERVERS
+        ],
+        "tool_servers": _clean_tool_servers(raw.get("tool_servers")),
+        "removed_tools": [
+            name
+            for name in _unique(raw.get("removed_tools"), _NAME_RE)
             if name not in REQUIRED_SERVERS
         ],
         "heartbeat": _clean_schedule(raw.get("heartbeat"), "heartbeat"),

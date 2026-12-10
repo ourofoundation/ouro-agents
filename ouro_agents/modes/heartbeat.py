@@ -1197,8 +1197,18 @@ def refresh_heartbeat_platform_context(agent: "OuroAgent") -> None:
 
 
 def heartbeat_servers(agent: "OuroAgent") -> list[str]:
-    """Default MCP servers for heartbeat / planning / review runs."""
-    return list(getattr(agent.config.heartbeat, "servers", None) or ["ouro"])
+    """Default MCP servers for heartbeat / planning / review runs: the ones
+    the config lists, and any the agent's controllers added on Ouro (they put
+    those there for the agent to use)."""
+    servers = list(getattr(agent.config.heartbeat, "servers", None) or ["ouro"])
+    control = getattr(agent, "control", None)
+    added = (control.settings.get("tool_servers") or {}) if control else {}
+    in_config = {
+        server.name for server in getattr(agent.config, "mcp_servers", None) or []
+    }
+    return servers + [
+        name for name in added if name not in servers and name not in in_config
+    ]
 
 
 def _append_shared_context_snapshot(

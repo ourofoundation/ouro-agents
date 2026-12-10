@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -74,6 +75,7 @@ from .mcp_client import MCPConnection, streamable_http_transport
 from .mcp_http import ManagedMcpProcess, spawn_managed_mcp_http
 from .mcp_locking import McpServerLocks, wrap_mcp_tool_with_lock
 from .mcp_paths import wrap_mcp_tool_with_workspace_paths
+from .redact import mask_text
 from .notification_inbox import wrap_write_comment_with_mark_read
 from .run_context import (
     ActiveRunRegistry,
@@ -168,6 +170,26 @@ if TYPE_CHECKING:
     from .subagents.context import SubAgentContext
 
 logger = logging.getLogger(__name__)
+
+
+def _connect_error(exc: BaseException) -> str:
+    """Why a tool server didn't connect, in a line a controller can act on."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if isinstance(status, int):
+        hint = {
+            401: " (it wants a credential: check the headers and their variables)",
+            403: " (the credential isn't allowed in)",
+            404: " (nothing at that URL)",
+        }.get(status, "")
+        return f"The server answered {status}{hint}"
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "Timeout" in type(
+        exc
+    ).__name__:
+        return "No answer in time"
+    text = " ".join(str(exc).split())
+    return f"{type(exc).__name__}: {text}"[:200] if text else type(exc).__name__
 
 
 def _dedup_bullet_lines(text: str) -> str:
@@ -270,6 +292,14 @@ class OuroAgent:
         # applied before the model is built and the scheduler starts
         self.control = OuroControl(self)
         self._parked_servers: dict[str, tuple[dict, list[dict]]] = {}
+        # The tool servers that are connected, by name: what each was
+        # connected as (a hash of its definition), its connection and the
+        # process it runs in if the agent started one. And why the others aren't.
+        self._live_servers: dict[
+            str, tuple[str, MCPConnection, ManagedMcpProcess | None]
+        ] = {}
+        self._server_errors: dict[str, str] = {}
+        self._servers_lock = threading.Lock()
         self.skills = load_startup_skills(config)
         self.skill_directory = get_skill_directory(config)
         # Fallback tracker/ledger used when no RunContext is bound (startup
@@ -1330,7 +1360,9 @@ class OuroAgent:
 
         Models, skills, documents and tool servers follow from the next run
         on; a run already going keeps what it started with. A new heartbeat or
-        dream schedule replaces the scheduler's jobs at once.
+        dream schedule replaces the scheduler's jobs at once. Tool servers
+        they added, changed or removed are connected and dropped here, and
+        again when a variable one of them names changes.
         """
         if "models" in changed:
             self.model = self._build_model(self.config.agent.model)
@@ -1338,7 +1370,9 @@ class OuroAgent:
             self.soul = effective_text(self.config.agent.workspace, "soul")
             self.skills = load_startup_skills(self.config)
             self.skill_directory = get_skill_directory(self.config)
-        if "tools" in changed:
+        if changed & {"servers", "variables"} and self._mcp_connected:
+            self._sync_servers()
+        if changed & {"tools", "servers", "variables"}:
             self._park_disabled_servers()
         if "schedule" in changed:
             self.scheduler.reschedule_system_jobs()
@@ -1368,6 +1402,160 @@ class OuroAgent:
             index = [item for item in index if item.get("server") != server]
         self._deferred_tools = tools
         self._deferred_index = index
+
+    def _wanted_servers(self) -> tuple[dict[str, MCPServerConfig], dict[str, str]]:
+        """The tool servers the agent should be connected to, by name, and
+        why any can't be.
+
+        The config file's servers, minus the ones the controllers removed on
+        Ouro, with each server kept on Ouro in place of the config's server of
+        the same name or added to them. A server is one thing wherever it was
+        written down.
+        """
+        wanted: dict[str, MCPServerConfig] = {}
+        errors: dict[str, str] = {}
+        removed = self.control.removed_servers()
+        for server in self.config.mcp_servers:
+            if server.name not in removed:
+                wanted[server.name] = server
+        for name, spec in self.control.tool_servers(
+            {server.name: server for server in self.config.mcp_servers}
+        ).items():
+            if spec.get("command") and not self.control.accepts_commands:
+                # The config file's own server of that name, if any, stays
+                errors[name] = (
+                    "This agent doesn't start servers from Ouro with a command. "
+                    "Its config sets that (security.ouro_commands)."
+                )
+                continue
+            if spec["missing"]:
+                wanted.pop(name, None)
+                errors[name] = "Needs a variable it doesn't have: " + ", ".join(
+                    spec["missing"]
+                )
+                continue
+            try:
+                wanted[name] = MCPServerConfig(
+                    name=name,
+                    transport="stdio" if spec.get("command") else "streamable-http",
+                    command=spec.get("command"),
+                    args=spec.get("args"),
+                    env=spec.get("env"),
+                    url=spec.get("url"),
+                    headers=spec.get("headers"),
+                    description=spec.get("description"),
+                )
+            except ValueError as exc:
+                wanted.pop(name, None)
+                errors[name] = " ".join(str(exc).split())[:200]
+        return wanted, errors
+
+    def _sync_servers(self) -> None:
+        """Connect the tool servers the agent should have and let go of the
+        ones it shouldn't: at startup, and whenever its controllers add,
+        change or remove one on Ouro.
+
+        One that doesn't connect is tried again at the next check-in, and the
+        status report says why. The registry is replaced, not edited, so a run
+        that is reading it keeps a consistent view.
+        """
+        with self._servers_lock:
+            wanted, errors = self._wanted_servers()
+            marks = {
+                name: hashlib.sha256(server.model_dump_json().encode()).hexdigest()
+                for name, server in wanted.items()
+            }
+            for name in [
+                name
+                for name, (mark, _, _) in self._live_servers.items()
+                if marks.get(name) != mark
+            ]:
+                self._drop_server(name)
+
+            secrets = list(self.control.variables.values())
+            registry = (
+                dict(self._deferred_tools),
+                list(self._deferred_index),
+                {k: list(v) for k, v in self._deferred_tools_by_raw_name.items()},
+            )
+            for name, server in wanted.items():
+                if name in self._live_servers:
+                    continue
+                from_config = server is next(
+                    (s for s in self.config.mcp_servers if s.name == name), None
+                )
+                error = self._connect_one_server(
+                    server,
+                    registry=registry,
+                    # The agent waits on its own servers; one from Ouro that
+                    # doesn't answer shouldn't hold a check-in for long
+                    connect_timeout=30.0 if from_config else 15.0,
+                    mark=marks[name],
+                )
+                if error:
+                    errors[name] = mask_text(error, secrets) or "No answer"
+            (
+                self._deferred_tools,
+                self._deferred_index,
+                self._deferred_tools_by_raw_name,
+            ) = registry
+            self._server_errors = errors
+            self._mcp_connected = True
+
+    def _drop_server(self, name: str) -> None:
+        """Disconnect a server and take its tools out of the registry."""
+        _, connection, managed = self._live_servers.pop(name)
+        self._parked_servers.pop(name, None)
+        self._server_descriptions.pop(name, None)
+        index = [item for item in self._deferred_index if item.get("server") != name]
+        kept = {item["tool"] for item in index}
+        self._deferred_tools = {
+            tool: value for tool, value in self._deferred_tools.items() if tool in kept
+        }
+        self._deferred_tools_by_raw_name = {
+            raw: names
+            for raw, qualified in self._deferred_tools_by_raw_name.items()
+            if (names := [q for q in qualified if q.split(":", 1)[0] != name])
+        }
+        self._deferred_index = index
+        if connection in self._mcp_connections:
+            self._mcp_connections.remove(connection)
+        try:
+            connection.close()
+        except Exception:
+            pass
+        if managed is not None:
+            if managed in self._managed_mcp:
+                self._managed_mcp.remove(managed)
+            try:
+                managed.stop()
+            except Exception:
+                pass
+        logger.info("Disconnected MCP server: %s", name)
+
+    def _retry_servers(self) -> None:
+        """Try again the servers that didn't connect."""
+        if self._mcp_connected and self._server_errors:
+            self._sync_servers()
+            self._park_disabled_servers()
+
+    def server_state(self) -> dict[str, dict]:
+        """Each tool server the agent should have: whether it is connected,
+        how many tools it brought, and why not when it isn't."""
+        counts: dict[str, int] = {}
+        for item in self._deferred_index:
+            counts[item.get("server")] = counts.get(item.get("server"), 0) + 1
+        for name, (_, parked) in self._parked_servers.items():
+            counts[name] = counts.get(name, 0) + len(parked)
+        wanted, errors = self._wanted_servers()
+        return {
+            name: {
+                "connected": name in self._live_servers,
+                "tools": counts.get(name, 0),
+                "error": self._server_errors.get(name) or errors.get(name),
+            }
+            for name in {*wanted, *errors}
+        }
 
     def _get_ouro_client(self):
         """Build or return a cached Ouro SDK client for runtime platform calls.
@@ -1641,9 +1829,7 @@ class OuroAgent:
         if self._mcp_connected:
             return
 
-        for server in self.config.mcp_servers:
-            self._connect_one_server(server)
-        self._mcp_connected = True
+        self._sync_servers()
         self._park_disabled_servers()
 
         try:
@@ -1718,37 +1904,44 @@ class OuroAgent:
                 schema["nullable"] = True
             del schema["anyOf"]
 
-    def _connect_one_server(self, server: MCPServerConfig) -> None:
+    def _connect_one_server(
+        self,
+        server: MCPServerConfig,
+        *,
+        registry: tuple[dict, list[dict], dict] | None = None,
+        connect_timeout: float = 30.0,
+        mark: str = "",
+    ) -> str | None:
+        """Connect one server and register its tools (into ``registry`` when
+        one is being built). Returns why it didn't connect, or None."""
         command = (
             sys.executable
             if server.command in {"python", "python3"}
             else server.command
         )
-        if server.transport == "stdio":
-            if not command:
-                return
-            try:
+        managed: ManagedMcpProcess | None = None
+        try:
+            if server.transport == "stdio":
+                if not command:
+                    return "It has no command to start"
                 server_params = StdioServerParameters(
                     command=command,
                     args=server.args or [],
                     env=self._mcp_server_env(server),
                     cwd=self._mcp_server_cwd(),
                 )
-                connection = MCPConnection(partial(stdio_client, server_params))
-                tools = connection.open()
-                self._mcp_connections.append(connection)
-                self._mcp_locks.register_stdio(server.name)
-                self._register_mcp_tools(server, tools, lock_stdio=True)
-                logger.info("Connected to MCP server: %s (stdio)", server.name)
-            except Exception as e:
-                logger.error("Failed to connect to MCP server %s: %s", server.name, e)
-        elif server.transport == "streamable-http":
-            if not server.url:
-                logger.error(
-                    "MCP server %s: streamable-http requires url", server.name
+                connection = MCPConnection(
+                    partial(stdio_client, server_params),
+                    connect_timeout=connect_timeout,
                 )
-                return
-            try:
+                tools = connection.open()
+                self._mcp_locks.register_stdio(server.name)
+            else:
+                if not server.url:
+                    logger.error(
+                        "MCP server %s: streamable-http requires url", server.name
+                    )
+                    return "It has no URL"
                 env = self._mcp_server_env(server)
                 if command:
                     managed = spawn_managed_mcp_http(
@@ -1761,21 +1954,42 @@ class OuroAgent:
                     )
                     self._managed_mcp.append(managed)
                 api_key = env.get("OURO_API_KEY")
-                headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+                headers = dict(server.headers or {}) or (
+                    {"Authorization": f"Bearer {api_key}"} if api_key else None
+                )
                 connection = MCPConnection(
-                    partial(streamable_http_transport, server.url, headers)
+                    partial(streamable_http_transport, server.url, headers),
+                    connect_timeout=connect_timeout,
                 )
                 tools = connection.open()
-                self._mcp_connections.append(connection)
                 self._mcp_locks.register_http(server.name)
-                self._register_mcp_tools(server, tools, lock_stdio=False)
-                logger.info(
-                    "Connected to MCP server: %s (streamable-http %s)",
-                    server.name,
-                    server.url,
-                )
-            except Exception as e:
-                logger.error("Failed to connect to MCP server %s: %s", server.name, e)
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if managed is not None:
+                if managed in self._managed_mcp:
+                    self._managed_mcp.remove(managed)
+                try:
+                    managed.stop()
+                except Exception:
+                    pass
+            reason = _connect_error(exc)
+            logger.error(
+                "Failed to connect to MCP server %s: %s", server.name, reason
+            )
+            return reason
+        self._mcp_connections.append(connection)
+        extra = {"registry": registry} if registry is not None else {}
+        self._register_mcp_tools(
+            server, tools, lock_stdio=server.transport == "stdio", **extra
+        )
+        self._live_servers[server.name] = (mark, connection, managed)
+        logger.info(
+            "Connected to MCP server: %s (%s)",
+            server.name,
+            "stdio" if server.transport == "stdio" else f"streamable-http {server.url}",
+        )
+        return None
 
     def _mcp_server_cwd(self) -> str | None:
         """Start MCP servers outside the workspace when a sandbox can write it.
@@ -1816,7 +2030,15 @@ class OuroAgent:
         tools,
         *,
         lock_stdio: bool,
+        registry: tuple[dict, list[dict], dict] | None = None,
     ) -> None:
+        """Add a server's tools to the registry, or to a copy being built
+        (``registry``: tools, index, tools by raw name) that replaces it."""
+        deferred_tools, deferred_index, by_raw_name = registry or (
+            self._deferred_tools,
+            self._deferred_index,
+            self._deferred_tools_by_raw_name,
+        )
         if server.description:
             self._server_descriptions[server.name] = server.description
         for mcp_tool in tools:
@@ -1841,8 +2063,8 @@ class OuroAgent:
                     get_ouro=self._get_ouro_client,
                     get_config=lambda: self.config.event_delivery.notification_inbox,
                 )
-            self._deferred_tools[qualified_name] = mcp_tool
-            self._deferred_index.append(
+            deferred_tools[qualified_name] = mcp_tool
+            deferred_index.append(
                 {
                     "tool": qualified_name,
                     "server": server.name,
@@ -1854,9 +2076,7 @@ class OuroAgent:
                     "output_type": getattr(mcp_tool, "output_type", "string"),
                 }
             )
-            self._deferred_tools_by_raw_name.setdefault(mcp_tool.name, []).append(
-                qualified_name
-            )
+            by_raw_name.setdefault(mcp_tool.name, []).append(qualified_name)
 
     def cancel_active_runs(self, reason: str = "shutdown") -> None:
         """Ask all in-flight smolagents loops owned by this agent to stop."""
@@ -1883,6 +2103,8 @@ class OuroAgent:
                 pass
         self._mcp_connections.clear()
         self._mcp_locks.clear()
+        self._live_servers.clear()
+        self._server_errors.clear()
         self._deferred_tools.clear()
         self._parked_servers.clear()
         self._deferred_tools_by_raw_name.clear()

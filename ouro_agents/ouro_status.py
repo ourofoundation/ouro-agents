@@ -84,6 +84,61 @@ def config_snapshot(path: str | Path | None = None) -> dict[str, Any] | None:
     return redact_config(raw) if isinstance(raw, dict) else None
 
 
+def _tool_servers(agent: Any, disabled: set[str]) -> list[dict[str, Any]]:
+    """Every tool server the agent has or should have, as one list.
+
+    ``source`` says where its definition is kept: "local" is the config file
+    and "ouro" is the agent's settings on Ouro, with ``in_config`` when it
+    stands in for a config file's server. A config file's server reports how
+    it is reached (never its env values), so the page can show and change it.
+    """
+    config = agent.config
+    control = getattr(agent, "control", None)
+    kept = (control.settings.get("tool_servers") or {}) if control else {}
+    removed = control.removed_servers() if control else set()
+    state = agent.server_state()
+    servers: list[dict[str, Any]] = []
+    local = set()
+    for server in config.mcp_servers or []:
+        local.add(server.name)
+        if server.name in removed:
+            continue
+        entry: dict[str, Any] = {
+            "name": server.name,
+            "description": _clip(server.description),
+            "enabled": server.name not in disabled,
+            "source": "ouro" if server.name in kept else "local",
+        }
+        if server.name in kept:
+            entry["in_config"] = True
+        else:
+            entry["transport"] = server.transport
+            if server.command:
+                entry["command"] = server.command
+                entry["args"] = list(server.args or [])
+                entry["env"] = sorted(server.env or {})
+            if server.url:
+                entry["url"] = server.url
+        servers.append(entry)
+    servers += [
+        {
+            "name": name,
+            "description": _clip(spec.get("description")),
+            "enabled": name not in disabled,
+            "source": "ouro",
+        }
+        for name, spec in kept.items()
+        if name not in local
+    ]
+    for entry in servers:
+        live = state.get(entry["name"])
+        if live:
+            entry["connected"] = live["connected"]
+            entry["tools"] = live["tools"]
+            entry["error"] = _clip(live["error"])
+    return servers
+
+
 def _skills(workspace: Any) -> list[dict[str, Any]]:
     """Every skill the agent has, including ones its controllers turned off."""
     from .skills import list_skills_with_state
@@ -172,15 +227,17 @@ def build_status(agent: Any) -> dict[str, Any]:
             "trusted": names(security.trusted),
             "accepts_ouro_roles": bool(security.ouro_roles),
         },
+        # Whether it takes tool servers and variables its controllers add on Ouro
+        "accepts_ouro_tools": control.accepts_tools,
+        # The variables from Ouro it has, by name; "shadowed" ones keep the
+        # value its own machine sets
+        "variables": {
+            "names": sorted(control.variables),
+            "shadowed": control.shadowed_variables(),
+        },
         "skills": _skills(config.agent.workspace),
         # Its config file, secrets blanked, so Ouro can keep its history
         "config": config_snapshot(),
-        "tool_servers": [
-            {
-                "name": server.name,
-                "description": _clip(server.description),
-                "enabled": server.name not in disabled,
-            }
-            for server in config.mcp_servers or []
-        ],
+        "tool_servers": _tool_servers(agent, disabled),
+        "accepts_ouro_commands": control.accepts_commands,
     }

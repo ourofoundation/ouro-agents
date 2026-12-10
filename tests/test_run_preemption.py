@@ -230,7 +230,7 @@ def _fake_mcp_connection(monkeypatch) -> dict:
     seen: dict = {}
 
     class _FakeConnection:
-        def __init__(self, transport):
+        def __init__(self, transport, **_):
             seen["transport"] = transport
 
         def open(self):
@@ -253,6 +253,7 @@ def test_streamable_http_connect_uses_server_url(monkeypatch):
     agent.config.agent.sandbox.mode = "local"
     agent.config.heartbeat.active_hours = None
     agent._mcp_connections = []
+    agent._live_servers = {}
     agent._managed_mcp = []
     agent._mcp_locks = McpServerLocks()
     agent._deferred_tools = {}
@@ -282,6 +283,7 @@ def test_stdio_python_command_uses_running_interpreter(monkeypatch):
     seen = _fake_mcp_connection(monkeypatch)
     agent = MagicMock(spec=OuroAgent)
     agent._mcp_connections = []
+    agent._live_servers = {}
     agent._mcp_locks = McpServerLocks()
     agent._mcp_server_env = lambda server: {}
     agent._mcp_server_cwd = lambda: None

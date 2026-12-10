@@ -85,6 +85,20 @@ class FakeAgent:
             self.on_change(changed)
         self.changes.append(set(changed))
 
+    def _retry_servers(self) -> None:
+        pass
+
+    def server_state(self) -> dict[str, dict]:
+        """As the real agent reports them, with nothing connected."""
+        return {
+            name: {
+                "connected": False,
+                "tools": 0,
+                "error": None,
+            }
+            for name, spec in self.control.tool_servers().items()
+        }
+
 
 def agent_config(workspace: Path, **overrides: Any):
     from ouro_agents.config import OuroAgentsConfig

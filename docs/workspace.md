@@ -151,6 +151,32 @@ agent runs on it, so it survives a restart while Ouro is unreachable, and
 removing a setting on Ouro puts the local config back. A changed model is paid
 for with the agent's own provider key.
 
+### Tool servers and variables added on Ouro
+
+Controllers see one list of tool servers and can change any of it. A server
+kept on Ouro is reached by URL over streamable HTTP (https, or http on this
+machine) or started with a command; one with the name of a server in
+`mcp_servers` takes its place (keeping that server's `env`), and a server in
+`mcp_servers` can be removed there too (`ouro` excepted). A command from Ouro
+is not started when `security.ouro_commands` is false: the page
+says so and the config file's own server, if any, stays. A server is connected as soon as the agent hears
+of it, tried again at each check-in if it didn't connect, and dropped when it
+is removed. One named like a server in the agent's own config is left out. The
+heartbeat may use servers from Ouro alongside `heartbeat.servers`.
+
+A **variable** is a value given by name, like `GITHUB_TOKEN`. A server's
+headers name variables as `${NAME}` (only variables from Ouro fill them, never
+this machine's environment), and each variable is set in the agent's
+environment unless the machine already sets that name, which keeps its own
+value. Names the machine or the harness gives a meaning to (`PATH`, `OURO_*`,
+`PYTHON*`, proxies and the like) are refused. The code sandbox sees a variable
+only when `sandbox.env_allowlist` names it. Values are cached in
+`protected/variables.json`, readable by the agent's user alone and hidden from
+the sandbox, and are masked in everything the agent reports. The status report
+carries names only.
+
+Set `security.ouro_tools` to `false` to refuse both.
+
 ### Controllers and trusted people named on Ouro
 
 The same answer carries who holds a role on the agent: `controllers` (the

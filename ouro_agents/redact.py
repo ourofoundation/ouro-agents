@@ -64,13 +64,26 @@ _SECRET_ENV_NAME = re.compile(
 )
 
 
+# Values the agent was handed as secrets, whatever they are named (the
+# variables its controllers keep for it on Ouro)
+_KNOWN_SECRETS: set[str] = set()
+
+
+def set_known_secrets(values: Any) -> None:
+    """Replace the values masked by name-blind match. Very short ones are
+    left out: masking them would chew up ordinary text."""
+    _KNOWN_SECRETS.clear()
+    _KNOWN_SECRETS.update(v for v in values if isinstance(v, str) and len(v) >= 6)
+
+
 def env_secrets() -> list[str]:
-    """Values of secret-named environment variables, longest first."""
+    """Values of secret-named environment variables and of the secrets the
+    agent was handed, longest first."""
     values = {
         value
         for name, value in os.environ.items()
         if _SECRET_ENV_NAME.search(name) and value and len(value) >= 12
-    }
+    } | _KNOWN_SECRETS
     return sorted(values, key=len, reverse=True)
 
 

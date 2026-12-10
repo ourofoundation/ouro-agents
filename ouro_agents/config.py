@@ -422,6 +422,9 @@ class MCPServerConfig(BaseModel):
     args: Optional[List[str]] = None
     env: Optional[Dict[str, str]] = None
     url: Optional[str] = None
+    # Sent with every request to a streamable-http server. Without any, a
+    # server given OURO_API_KEY in ``env`` gets it as a bearer token.
+    headers: Optional[Dict[str, str]] = None
     # One-line summary shown in the tool directory when this server is collapsed
     # to a single entry. Keep it to the capabilities an agent would scan for.
     description: Optional[str] = None
@@ -662,6 +665,17 @@ class SecurityConfig(BaseModel):
     # Also take controllers and trusted people from the agent's owner on Ouro
     # (the /agents page). False keeps it to the two lists above.
     ouro_roles: bool = True
+    # Also take tool servers and variables from its controllers on Ouro: they
+    # can add a server (by URL, or a command this machine runs), change or
+    # remove the ones below, and give it variables. False keeps the agent to
+    # the servers and environment it has here; they can still turn those off.
+    ouro_tools: bool = True
+    # Also start tool servers its controllers define on Ouro with a command.
+    # Such a server runs as this agent's user, outside the sandbox, so its
+    # controllers on Ouro can run programs on this machine. False refuses
+    # those: they can still add servers by URL, and turn off or remove the
+    # command servers defined below.
+    ouro_commands: bool = True
 
     # Runtime-resolved, never read from / written to config files. Populated by
     # the agent at startup from ``controllers`` / ``trusted``.

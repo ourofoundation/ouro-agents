@@ -4,8 +4,8 @@ An agent with an owner on Ouro (see ``ouro-agents claim``) checks in with
 ``POST /agents/check-in``: it reports its status (see ``ouro_status``) and its
 own ``SOUL.md``, ``HEARTBEAT.md``, ``CURIOSITY.md`` and skill files, and gets back what its
 controllers keep for it there: documents that replace its own files, settings
-over its config (see ``ouro_settings``), who holds a role on it, and the
-version of their latest change. Applying all of it means the agent runs on
+over its config and tool servers they added (see ``ouro_settings``), variables
+they gave it, who holds a role on it, and the version of their latest change. Applying all of it means the agent runs on
 that version, which the next report says.
 
 Only the serving process checks in: at startup, before and after each
@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
 from pathlib import Path
@@ -32,8 +33,11 @@ from .ouro_settings import (
     changed_areas,
     clean_roles,
     clean_settings,
+    clean_variables,
+    fill,
     local_snapshot,
 )
+from .redact import set_known_secrets
 from .tools.workspace_paths import protected_root
 
 logger = logging.getLogger(__name__)
@@ -72,8 +76,9 @@ def call(ouro: Any, path: str, body: dict[str, Any]) -> Any:
     return answer.get("data")
 
 
-def _store(path: Path, text: str | None) -> bool:
-    """Write ``text`` atomically, or remove the file for None. True if it changed."""
+def _store(path: Path, text: str | None, *, private: bool = False) -> bool:
+    """Write ``text`` atomically, or remove the file for None. True if it
+    changed. A ``private`` file is readable by the agent's user alone."""
     old = path.read_text() if path.exists() else None
     if old == text:
         return False
@@ -82,6 +87,9 @@ def _store(path: Path, text: str | None) -> bool:
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
+        if private:
+            tmp.touch(mode=0o600)
+            tmp.chmod(0o600)
         tmp.write_text(text)
         tmp.replace(path)
     return True
@@ -214,6 +222,18 @@ class OuroControl:
         self.roles = clean_roles(
             _load_json(self._root / "roles.json") if config.security.ouro_roles else {}
         )
+        # Tool servers and variables from Ouro, unless the config refuses them
+        self.accepts_tools = bool(config.security.ouro_tools)
+        if not self.accepts_tools:
+            self._keep_local_servers(self.settings)
+        # What the machine's own environment sets; Ouro never replaces these
+        self._local_env = frozenset(os.environ)
+        self.variables: dict[str, str] = {}
+        self._set_variables(
+            clean_variables(_load_json(self._variables_file))
+            if self.accepts_tools
+            else {}
+        )
         self.local_actors: tuple[list[str], list[str]] = ([], [])
         # Whether someone operates the agent on Ouro; runs are only sent then
         self.operated = False
@@ -227,6 +247,107 @@ class OuroControl:
     def disabled_servers(self) -> set[str]:
         """Tool servers the agent's controllers turned off on Ouro."""
         return set(self.settings.get("disabled_tools") or []) - REQUIRED_SERVERS
+
+    @property
+    def accepts_commands(self) -> bool:
+        """Whether a server from Ouro may be started with a command here."""
+        security = self.agent.config.security
+        return self.accepts_tools and bool(getattr(security, "ouro_commands", True))
+
+    @staticmethod
+    def _keep_local_servers(settings: dict[str, Any]) -> None:
+        """Drop what Ouro says about which servers the agent has."""
+        settings.pop("tool_servers", None)
+        settings.pop("removed_tools", None)
+
+    def removed_servers(self) -> set[str]:
+        """Servers in the config file its controllers took away on Ouro."""
+        return set(self.settings.get("removed_tools") or []) - REQUIRED_SERVERS
+
+    def tool_servers(self, local: Any = None) -> dict[str, dict[str, Any]]:
+        """Tool servers kept on Ouro, by name, ready to connect: ``{"url",
+        "headers"}`` or ``{"command", "args", "env"}``, with ``"description"``
+        and ``"missing"``.
+
+        Each ``${NAME}`` is filled from the agent's environment, which holds
+        the variables from Ouro, and ``missing`` lists the names with no
+        value. ``local`` is the config file's servers by name: one kept on
+        Ouro under the same name starts from that server's env, so a value
+        the config file holds needn't be given again.
+        """
+        values = {**self.variables, **os.environ}
+        servers: dict[str, dict[str, Any]] = {}
+        for name, spec in (self.settings.get("tool_servers") or {}).items():
+            missing: list[str] = []
+
+            def filled(text: str) -> str:
+                value, lacking = fill(text, values)
+                missing.extend(n for n in lacking if n not in missing)
+                return value
+
+            server: dict[str, Any] = {"description": spec.get("description")}
+            if "command" in spec:
+                env = dict(getattr((local or {}).get(name), "env", None) or {})
+                for key, text in (spec.get("env") or {}).items():
+                    value, lacking = fill(text, values)
+                    if not lacking:
+                        env[key] = value
+                    elif key not in env:
+                        missing.extend(n for n in lacking if n not in missing)
+                server.update(
+                    command=spec["command"],
+                    args=[filled(arg) for arg in spec.get("args") or []],
+                    env=env or None,
+                )
+            else:
+                server.update(
+                    url=spec["url"],
+                    headers={
+                        key: filled(text)
+                        for key, text in (spec.get("headers") or {}).items()
+                    },
+                )
+            server["missing"] = missing
+            servers[name] = server
+        return servers
+
+    # -- Variables -------------------------------------------------------------
+
+    @property
+    def _variables_file(self) -> Path:
+        # Hidden from the code sandbox (see docker_sandbox._seal_args)
+        return self._root / "variables.json"
+
+    def shadowed_variables(self) -> list[str]:
+        """Variables from Ouro the machine's own environment already sets,
+        which keeps its own value there."""
+        return sorted(name for name in self.variables if name in self._local_env)
+
+    def _set_variables(self, variables: dict[str, str]) -> None:
+        """Take the variables and put them in the environment, leaving alone
+        whatever the machine set itself."""
+        for name in self.variables:
+            if name not in self._local_env and name not in variables:
+                os.environ.pop(name, None)
+        for name, value in variables.items():
+            if name not in self._local_env:
+                os.environ[name] = value
+        self.variables = variables
+        set_known_secrets(variables.values())
+
+    def apply_variables(self, raw: Any) -> bool:
+        """Take the variables Ouro sent. True if anything changed."""
+        variables = clean_variables(raw) if self.accepts_tools else {}
+        if variables == self.variables:
+            return False
+        _store(
+            self._variables_file,
+            json.dumps(variables, indent=2, sort_keys=True),
+            private=True,
+        )
+        self._set_variables(variables)
+        logger.info("Variables from Ouro: %s", ", ".join(sorted(variables)) or "none")
+        return True
 
     # -- Roles ---------------------------------------------------------------
 
@@ -269,26 +390,38 @@ class OuroControl:
     # -- Check-in --------------------------------------------------------------
 
     def apply(self, answer: dict[str, Any]) -> None:
-        """Take an answer: documents, settings and roles. Raises if the agent
-        couldn't take them; whatever it didn't is tried again next time."""
+        """Take an answer: documents, settings, variables and roles. Raises if
+        the agent couldn't take them; whatever it didn't is tried again next
+        time."""
         from .skills import set_disabled_skills
 
         self.apply_roles(answer.get("roles"))
         changed = set(self._pending)
         if store_documents(self.workspace, answer.get("documents")):
             changed.add("documents")
+        # An Ouro that doesn't send variables yet takes none away
+        if "variables" in answer and self.apply_variables(answer["variables"]):
+            changed.add("variables")
         settings = clean_settings(answer.get("settings"))
-        areas = changed_areas(self.settings, settings)
+        if not self.accepts_tools:
+            self._keep_local_servers(settings)
+        previous = self.settings
+        areas = changed_areas(previous, settings)
         if areas:
             apply_settings(self.agent.config, self.local, settings)
             set_disabled_skills(self.workspace, settings.get("disabled_skills") or [])
+            # The agent reads them from here while it takes the change
+            self.settings = settings
         self._pending = changed | areas
         if self._pending:
-            self.agent._on_ouro_change(self._pending)
+            try:
+                self.agent._on_ouro_change(self._pending)
+            except Exception:
+                # Not running on them yet, so the next check-in tries again
+                self.settings = previous
+                raise
             self._pending = set()
         if areas:
-            # Kept only once the agent runs on them, so a failure is retried
-            self.settings = settings
             _store_json(self._root / "settings.json", settings)
             logger.info("Applied settings from Ouro: %s", settings or "none")
 
@@ -327,6 +460,8 @@ class OuroControl:
 
     def _check_in(self) -> None:
         ouro = self.agent._get_ouro_client()
+        # A server that didn't connect last time gets another try
+        self.agent._retry_servers()
         documents = local_documents(self.workspace)
         skills = documents.pop("skills")
         digest = hashlib.sha256(json.dumps(skills, sort_keys=True).encode()).hexdigest()

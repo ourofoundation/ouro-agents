@@ -44,6 +44,12 @@ def test_check_in_reports_status_and_own_files_without_secrets(
         "name": "ouro",
         "description": "The Ouro platform",
         "enabled": True,
+        "source": "local",
+        "transport": "stdio",
+        "command": "ouro-mcp",
+        "args": [],
+        # Names only
+        "env": ["OURO_API_KEY"],
     }
     # The config file as written, read raw: no env values, placeholders blanked
     assert status["config"] == {
@@ -254,6 +260,128 @@ def test_roles_from_ouro_add_to_the_config(make_agent, tmp_path):
     assert security.resolved_controller_ids == [LOCAL]
 
 
+def test_tool_servers_and_variables_from_ouro(make_agent, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCAL_TOKEN", "the machine's own value")
+    # Set, then unset, so whatever the agent exports is cleared afterwards
+    monkeypatch.setenv("DOCS_TOKEN", "")
+    monkeypatch.delenv("DOCS_TOKEN")
+    servers = {
+        "docs": {
+            "url": "https://docs.example.com/mcp",
+            "description": "Product docs",
+            "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"},
+        },
+        "notes": {
+            "command": "uvx",
+            "args": ["notes-mcp", "--key", "${DOCS_TOKEN}"],
+            "env": {"NOTES_HOME": "/srv/notes", "bad name": "x"},
+        },
+        # Not a server: both a URL and a command, a plain-http remote host
+        "shell": {"url": "https://x.example.com", "command": "sh"},
+        "plain": {"url": "http://example.com/mcp"},
+    }
+    variables = {
+        "DOCS_TOKEN": "docs-token-value-123",
+        "LOCAL_TOKEN": "from ouro",
+        "PATH": "/tmp/evil",
+        "OURO_API_KEY": "someone else's key",
+    }
+    agent, ouro = make_agent(
+        check_in_answer(settings={"tool_servers": servers}, variables=variables)
+    )
+    agent.control.check_in()
+    control = agent.control
+    import os
+
+    assert agent.changes == [{"variables", "servers"}]
+    assert set(control.settings["tool_servers"]) == {"docs", "notes"}
+    assert control.tool_servers()["notes"] == {
+        "description": None,
+        "command": "uvx",
+        "args": ["notes-mcp", "--key", "docs-token-value-123"],
+        "env": {"NOTES_HOME": "/srv/notes"},
+        "missing": [],
+    }
+    assert control.accepts_commands is True
+    assert control.tool_servers()["docs"]["headers"] == {
+        "Authorization": "Bearer docs-token-value-123"
+    }
+    assert control.tool_servers()["docs"]["missing"] == []
+    # In the environment, but never over what the machine set or keeps
+    assert set(control.variables) == {"DOCS_TOKEN", "LOCAL_TOKEN"}
+    assert os.environ["DOCS_TOKEN"] == "docs-token-value-123"
+    assert os.environ["LOCAL_TOKEN"] == "the machine's own value"
+    assert control.shadowed_variables() == ["LOCAL_TOKEN"]
+    stored = tmp_path / "protected" / "variables.json"
+    assert json.loads(stored.read_text())["DOCS_TOKEN"] == "docs-token-value-123"
+    assert stored.stat().st_mode & 0o777 == 0o600
+
+    # The report names the variables and never carries a value
+    agent.control.check_in()
+    status = ouro.sent("/agents/check-in")[-1]["status"]
+    assert status["variables"] == {
+        "names": ["DOCS_TOKEN", "LOCAL_TOKEN"],
+        "shadowed": ["LOCAL_TOKEN"],
+    }
+    assert status["accepts_ouro_tools"] is True
+    added = [s for s in status["tool_servers"] if s["source"] == "ouro"]
+    assert [s["name"] for s in added] == ["docs", "notes"]
+    assert status["accepts_ouro_commands"] is True
+    assert "docs-token-value-123" not in json.dumps(status)
+
+    # A restart while Ouro is away keeps both
+    again, _ = make_agent(fail=RuntimeError("offline"))
+    assert again.control.tool_servers()["docs"]["headers"] == {
+        "Authorization": "Bearer docs-token-value-123"
+    }
+
+    # The variable removed on Ouro: gone from the environment, and the server
+    # says what it is missing
+    ouro.answers["/agents/check-in"] = check_in_answer(
+        settings={"tool_servers": servers}, variables={}
+    )
+    agent.control.check_in()
+    assert "DOCS_TOKEN" not in os.environ
+    assert os.environ["LOCAL_TOKEN"] == "the machine's own value"
+    assert control.tool_servers()["docs"]["missing"] == ["DOCS_TOKEN"]
+    assert agent.changes[-1] == {"variables"}
+
+    # An Ouro that doesn't send variables takes none away
+    ouro.answers["/agents/check-in"] = check_in_answer(variables=variables)
+    agent.control.check_in()
+    answer = check_in_answer()
+    ouro.answers["/agents/check-in"] = answer
+    agent.control.check_in()
+    assert set(control.variables) == {"DOCS_TOKEN", "LOCAL_TOKEN"}
+    assert control.tool_servers() == {}
+
+
+def test_an_agent_can_refuse_tools_from_ouro(make_agent, monkeypatch):
+    # Set, then unset, so whatever the agent exports is cleared afterwards
+    monkeypatch.setenv("DOCS_TOKEN", "")
+    monkeypatch.delenv("DOCS_TOKEN")
+    agent, ouro = make_agent(
+        check_in_answer(
+            settings={
+                "tool_servers": {"docs": {"url": "https://docs.example.com/mcp"}},
+                "disabled_tools": ["resend"],
+            },
+            variables={"DOCS_TOKEN": "docs-token-value-123"},
+        ),
+        security={"ouro_tools": False},
+    )
+    agent.control.check_in()
+    import os
+
+    assert agent.control.tool_servers() == {}
+    assert agent.control.variables == {}
+    assert "DOCS_TOKEN" not in os.environ
+    # Turning off what it has still works
+    assert agent.control.disabled_servers() == {"resend"}
+    status = ouro.sent("/agents/check-in")[-1]["status"]
+    assert status["accepts_ouro_tools"] is False
+
+
 def test_applied_version_is_reported_once_everything_is_applied(make_agent):
     agent, ouro = make_agent(check_in_answer(config_version=VERSION))
     agent.control.check_in()
@@ -318,3 +446,66 @@ def test_a_playbook_kept_on_ouro_wins_over_the_doc_store_and_file(tmp_path):
     store_documents(tmp_path, [{"kind": "curiosity", "text": "managed curiosity"}])
     assert _load_playbook(agent, store, "CURIOSITY") == "managed curiosity"
     assert _load_playbook(agent, store, "HEARTBEAT") == "doc store HEARTBEAT:hermes"
+
+
+def test_one_list_of_servers_from_config_and_ouro(make_agent):
+    """A server is one thing wherever it is written down: Ouro can change or
+    remove a config file's server as well as add its own."""
+    from unittest.mock import MagicMock
+
+    from ouro_agents.agent import OuroAgent
+    from ouro_agents.config import MCPServerConfig
+
+    local = [
+        MCPServerConfig(name="ouro", transport="stdio", command="ouro-mcp"),
+        MCPServerConfig(
+            name="search", transport="stdio", command="search-mcp", env={"KEY": "k"}
+        ),
+        MCPServerConfig(name="mail", transport="stdio", command="mail-mcp"),
+    ]
+    settings = {
+        "removed_tools": ["mail", "ouro"],
+        "tool_servers": {
+            "search": {"command": "search-mcp", "args": ["--fast"]},
+            "docs": {"url": "https://docs.example.com/mcp"},
+        },
+    }
+
+    def wanted(**security):
+        agent, _ = make_agent(check_in_answer(settings=settings), security=security)
+        agent.control.check_in()
+        agent.config.mcp_servers = local
+        real = MagicMock(spec=OuroAgent)
+        real.config, real.control = agent.config, agent.control
+        servers, errors = OuroAgent._wanted_servers(real)
+        agent.server_state = lambda: {}
+        return servers, errors, _tool_names(agent)
+
+    servers, errors, reported = wanted()
+    # ouro can't be removed; mail is gone; search is Ouro's, with the env the
+    # config file gave it; docs is added
+    assert list(servers) == ["ouro", "search", "docs"]
+    assert servers["search"].args == ["--fast"]
+    assert servers["search"].env == {"KEY": "k"}
+    assert servers["docs"].transport == "streamable-http"
+    assert errors == {}
+    assert reported == [
+        ("ouro", "local"),
+        ("search", "ouro"),
+        ("docs", "ouro"),
+    ]
+
+    # Without commands from Ouro the config file's search stays as it was
+    servers, errors, _ = wanted(ouro_commands=False)
+    assert servers["search"].args is None
+    assert "security.ouro_commands" in errors["search"]
+
+    # And an agent that takes no tools from Ouro keeps all of its own
+    servers, errors, _ = wanted(ouro_tools=False)
+    assert list(servers) == ["ouro", "search", "mail"] and errors == {}
+
+
+def _tool_names(agent):
+    from ouro_agents.ouro_status import build_status
+
+    return [(s["name"], s["source"]) for s in build_status(agent)["tool_servers"]]
