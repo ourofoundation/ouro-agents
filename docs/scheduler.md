@@ -101,7 +101,9 @@ inbox is surfaced only as an urgency check), planning runs are suppressed,
 and the agent works from its `CURIOSITY.md` playbook — self-directed
 exploration and side projects. With hourly beats ending at 22:00 and
 `last_beats: 3`, the 20:00, 21:00, and 22:00 ticks are curiosity ticks.
-Requires `active_hours`; disabled by default.
+Requires `active_hours`; disabled by default. Its controllers can turn it on
+and set `last_beats` from the agent's page on Ouro, and keep the playbook
+there (see [workspace.md](workspace.md)).
 
 ## HTTP introspection
 

@@ -2,7 +2,7 @@
 
 An agent with an owner on Ouro (see ``ouro-agents claim``) checks in with
 ``POST /agents/check-in``: it reports its status (see ``ouro_status``) and its
-own ``SOUL.md``, ``HEARTBEAT.md`` and skill files, and gets back what its
+own ``SOUL.md``, ``HEARTBEAT.md``, ``CURIOSITY.md`` and skill files, and gets back what its
 controllers keep for it there: documents that replace its own files, settings
 over its config (see ``ouro_settings``), who holds a role on it, and the
 version of their latest change. Applying all of it means the agent runs on
@@ -38,7 +38,11 @@ from .tools.workspace_paths import protected_root
 
 logger = logging.getLogger(__name__)
 
-INSTRUCTION_FILES = {"soul": "SOUL.md", "heartbeat": "HEARTBEAT.md"}
+INSTRUCTION_FILES = {
+    "soul": "SOUL.md",
+    "heartbeat": "HEARTBEAT.md",
+    "curiosity": "CURIOSITY.md",
+}
 # A managed skill's name becomes a file name, so it is checked before use
 SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _MAX_MANAGED_SKILLS = 100
@@ -119,7 +123,7 @@ def effective_text(workspace: Path | str, kind: str) -> str:
 
 
 def local_documents(workspace: Path | str) -> dict[str, Any]:
-    """The agent's own soul, heartbeat and skill files, as Ouro takes them."""
+    """The agent's own soul, heartbeat, curiosity and skill files, as Ouro takes them."""
     from .skills import local_skill_files
 
     documents: dict[str, Any] = {}

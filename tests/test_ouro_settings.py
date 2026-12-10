@@ -66,6 +66,47 @@ def test_schedule_settings_are_checked():
     }
 
 
+def test_curiosity_settings_are_checked():
+    assert clean_settings(
+        {"heartbeat": {"curiosity": {"enabled": True, "last_beats": 2, "x": 1}}}
+    ) == {"heartbeat": {"curiosity": {"enabled": True, "last_beats": 2}}}
+    for beats in (0, 13, True, "3", 2.5):
+        assert clean_settings({"heartbeat": {"curiosity": {"last_beats": beats}}}) == {}
+    assert clean_settings({"heartbeat": {"curiosity": {"enabled": "yes"}}}) == {}
+    assert clean_settings({"heartbeat": {"curiosity": True}}) == {}
+
+
+def test_curiosity_from_ouro_fills_in_the_local_config_and_goes_back(tmp_path):
+    config = agent_config(
+        tmp_path,
+        heartbeat={
+            "enabled": True,
+            "every": "1h",
+            "active_hours": {"start": "08:00", "end": "22:00", "timezone": "UTC"},
+            "curiosity": {"enabled": False, "last_beats": 4},
+        },
+    )
+    local = local_snapshot(config)
+    assert local["heartbeat"]["curiosity"] == {"enabled": False, "last_beats": 4}
+
+    # Only on: the number of beats stays the local one
+    apply_settings(config, local, {"heartbeat": {"curiosity": {"enabled": True}}})
+    assert (config.heartbeat.curiosity.enabled, config.heartbeat.curiosity.last_beats) == (
+        True,
+        4,
+    )
+    apply_settings(config, local, {"heartbeat": {"curiosity": {"last_beats": 2}}})
+    assert (config.heartbeat.curiosity.enabled, config.heartbeat.curiosity.last_beats) == (
+        False,
+        2,
+    )
+    apply_settings(config, local, {})
+    assert (config.heartbeat.curiosity.enabled, config.heartbeat.curiosity.last_beats) == (
+        False,
+        4,
+    )
+
+
 def test_roles_keep_only_user_ids():
     assert clean_roles(
         {

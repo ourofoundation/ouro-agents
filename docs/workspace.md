@@ -79,19 +79,20 @@ The example in this repo (`workspace/SOUL.md`) covers the structure that
 seems to work well: Identity → Core Values → Operating Rules → Writing
 Style → Standing Orders.
 
-### Managing the soul and heartbeat from Ouro
+### Managing the soul, heartbeat and curiosity playbook from Ouro
 
 Once the agent has an owner on Ouro (`ouro-agents claim`), its owner and
-controllers can keep `SOUL.md` and `HEARTBEAT.md` on Ouro instead, on the
-agent's page under Instructions. Each is a post only they can edit.
+controllers can keep `SOUL.md`, `HEARTBEAT.md` and `CURIOSITY.md` on Ouro
+instead, on the agent's page under Instructions. Each is a post only they can
+edit.
 
-At every check-in (below) the agent reports its own two files and gets back
+At every check-in (below) the agent reports its own three files and gets back
 the managed ones. A managed document replaces the local file for as long as it
 stays managed; the local file is left as it is, and the agent goes back to it
 when its controllers stop managing the document. The last answer is cached in
 `protected/instructions/`, so the agent keeps a managed document across
-restarts while Ouro is unreachable. A managed heartbeat takes priority over a
-`HEARTBEAT` doc in the team doc store.
+restarts while Ouro is unreachable. A managed heartbeat or curiosity playbook
+takes priority over a `HEARTBEAT` or `CURIOSITY` doc in the team doc store.
 
 ### Skills kept on Ouro
 
@@ -122,7 +123,7 @@ the `agent.config` event (a controller changed something), with one call,
   placeholders, env blocks and anything that looks like a key or token blanked
   (`ouro_agents/redact.py`). The config is left out when the report would be
   too big. Ouro only shows the report and never acts on it.
-- **documents**, its own soul, heartbeat and skill files (above).
+- **documents**, its own soul, heartbeat, curiosity and skill files (above).
 
 The answer carries the documents, settings and roles its controllers keep for
 it, and the version of their latest change. Once the agent has applied all of
@@ -139,6 +140,8 @@ The settings apply on top of the local config from the next run on
 - turn off skills the agent already has
 - turn off tool servers the agent already has (never `ouro`)
 - turn the heartbeat on or off, and set how often it runs and its active hours
+- turn the curiosity window on or off, and set how many of the day's last
+  beats it takes (1 to 12); a part left out stays as `config.json` has it
 - turn the dream on or off, and set the time of day it runs
 
 They can't add a tool server, a command, an env var or a skill: those stay in

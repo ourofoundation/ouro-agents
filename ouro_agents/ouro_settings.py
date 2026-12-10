@@ -6,6 +6,8 @@ Settings sit on top of the local config and can do exactly these things:
 - turn off skills the agent already has
 - turn off tool servers the agent already has (never ``ouro``)
 - turn the heartbeat on or off, and set how often it runs and its active hours
+- turn the heartbeat's curiosity window on or off, and set how many of the
+  day's last beats it takes
 - turn the dream on or off, and set the time of day it runs
 
 Nothing here can add a tool server, a command, an env var or a skill: those
@@ -36,6 +38,8 @@ _EVERY_RE = re.compile(r"^([1-9][0-9]{0,3})([mh])$")
 _MAX_ITEMS = 200
 # A heartbeat from Ouro runs every 5 minutes at the most, once a day at the least
 _HEARTBEAT_MINUTES = (5, 24 * 60)
+# The curiosity window takes at most this many of the day's last heartbeats
+_MAX_CURIOSITY_BEATS = 12
 
 # Config fields filled from a tier when the local config leaves them out
 # (see config._hydrate_from_model_tiers), and the tiers each one follows.
@@ -46,7 +50,7 @@ _FOLLOWERS = (
     ("memory", "extraction_model", ("light",)),
 )
 _SCHEDULE_FIELDS = {
-    "heartbeat": ("enabled", "every", "active_hours"),
+    "heartbeat": ("enabled", "every", "active_hours", "curiosity"),
     "dream": ("enabled", "every", "at", "timezone"),
 }
 # Which part of the agent a setting changes (see OuroAgent._on_ouro_change)
@@ -94,6 +98,22 @@ def _heartbeat_every(value: Any) -> str | None:
     return value if low <= minutes <= high else None
 
 
+def _clean_curiosity(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    clean: dict[str, Any] = {}
+    if isinstance(raw.get("enabled"), bool):
+        clean["enabled"] = raw["enabled"]
+    beats = raw.get("last_beats")
+    if (
+        isinstance(beats, int)
+        and not isinstance(beats, bool)
+        and 1 <= beats <= _MAX_CURIOSITY_BEATS
+    ):
+        clean["last_beats"] = beats
+    return clean or None
+
+
 def _clean_schedule(raw: Any, kind: str) -> dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
@@ -104,6 +124,7 @@ def _clean_schedule(raw: Any, kind: str) -> dict[str, Any]:
         clean.update(at=_clock(raw.get("at")), timezone=_time_zone(raw.get("timezone")))
     else:
         clean["every"] = _heartbeat_every(raw.get("every"))
+        clean["curiosity"] = _clean_curiosity(raw.get("curiosity"))
         hours = raw.get("active_hours", False)
         if hours is None:
             clean["active_hours"] = None  # all day, whatever the local config says
@@ -163,6 +184,12 @@ def changed_areas(old: dict[str, Any], new: dict[str, Any]) -> set[str]:
 # -- Applying them over the local config ---------------------------------------
 
 
+def _plain(value: Any) -> Any:
+    """A config value as plain data (a nested section as a dict)."""
+    dump = getattr(value, "model_dump", None)
+    return dump() if callable(dump) else copy.deepcopy(value)
+
+
 def local_snapshot(config: Any) -> dict[str, Any]:
     """What the agent's own config says, before anything from Ouro."""
     tiers = getattr(config, "models", None)
@@ -178,7 +205,7 @@ def local_snapshot(config: Any) -> dict[str, Any]:
     }
     for kind, fields in _SCHEDULE_FIELDS.items():
         target = getattr(config, kind, None)
-        snapshot[kind] = {f: copy.deepcopy(getattr(target, f, None)) for f in fields}
+        snapshot[kind] = {f: _plain(getattr(target, f, None)) for f in fields}
     # An empty window and no window both mean all day
     snapshot["heartbeat"]["active_hours"] = (
         snapshot["heartbeat"]["active_hours"] or None
@@ -222,9 +249,19 @@ def apply_settings(
         target = getattr(config, kind, None)
         if target is None:
             continue
-        wanted = {**local[kind], **(settings.get(kind) or {})}
-        if kind == "dream" and (settings.get("dream") or {}).get("at"):
+        managed = settings.get(kind) or {}
+        wanted = {**local[kind], **managed}
+        if kind == "dream" and managed.get("at"):
             wanted["every"] = None
         for field in fields:
             value = copy.deepcopy(wanted.get(field))
-            setattr(target, field, bool(value) if field == "enabled" else value)
+            if field == "enabled":
+                value = bool(value)
+            elif field == "curiosity":
+                # Each part Ouro leaves out stays as the local config has it
+                current = getattr(target, field, None)
+                if current is None:
+                    continue
+                parts = {**(local[kind].get(field) or {}), **(managed.get(field) or {})}
+                value = current.model_copy(update=parts)
+            setattr(target, field, value)

@@ -124,6 +124,12 @@ def build_status(agent: Any) -> dict[str, Any]:
             "enabled": bool(heartbeat.enabled),
             "every": heartbeat.every,
             "active_hours": heartbeat.active_hours or None,
+            # The day's last beats, spent on the agent's CURIOSITY playbook;
+            # only inside active hours
+            "curiosity": {
+                "enabled": bool(heartbeat.curiosity.enabled),
+                "last_beats": heartbeat.curiosity.last_beats,
+            },
             "next_run_at": _iso(
                 next_active_fire_time(jobs.get(SYSTEM_HEARTBEAT_ID), heartbeat)
             )

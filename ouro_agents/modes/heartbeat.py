@@ -248,11 +248,11 @@ def _load_playbook(
 ) -> str | None:
     """Load a playbook doc.
 
-    A heartbeat the agent's controllers keep on Ouro wins. Otherwise: team doc
-    store → global doc store → local file.
+    A heartbeat or curiosity playbook the agent's controllers keep on Ouro
+    wins. Otherwise: team doc store → global doc store → local file.
     """
-    if doc_name == "HEARTBEAT":
-        managed = managed_text(agent.config.agent.workspace, "heartbeat")
+    if doc_name in ("HEARTBEAT", "CURIOSITY"):
+        managed = managed_text(agent.config.agent.workspace, doc_name.lower())
         if managed:
             return managed
     playbook = None

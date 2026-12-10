@@ -77,6 +77,24 @@ def test_a_failed_check_in_keeps_what_was_pulled_before(make_agent, tmp_path):
     assert {"documents"} in agent.changes
 
 
+def test_curiosity_playbook_is_reported_and_kept_like_the_heartbeat(
+    make_agent, tmp_path
+):
+    (tmp_path / "CURIOSITY.md").write_text("local curiosity")
+    managed = {"kind": "curiosity", "name": "", "text": "managed curiosity"}
+    agent, ouro = make_agent(check_in_answer(documents=[managed]))
+
+    agent.control.check_in()
+    body = ouro.sent("/agents/check-in")[0]
+    assert body["documents"]["curiosity"] == "local curiosity"
+    assert body["status"]["heartbeat"]["curiosity"] == {
+        "enabled": False,
+        "last_beats": 3,
+    }
+    assert managed_text(tmp_path, "curiosity") == "managed curiosity"
+    assert (tmp_path / "CURIOSITY.md").read_text() == "local curiosity"
+
+
 def test_skills_kept_on_ouro_replace_and_add_to_its_own(make_agent, tmp_path):
     from ouro_agents.skills import (
         get_skill_directory,
@@ -281,3 +299,22 @@ def test_config_event_checks_in_in_the_background():
     assert result == {"status": "accepted", "event_type": "agent.config"}
     build.assert_not_called()
     background.add_task.assert_called_once_with(fake_agent.scheduler.check_in)
+
+
+def test_a_playbook_kept_on_ouro_wins_over_the_doc_store_and_file(tmp_path):
+    from types import SimpleNamespace
+
+    from ouro_agents.modes.heartbeat import _load_playbook
+    from ouro_agents.ouro_control import store_documents
+
+    (tmp_path / "CURIOSITY.md").write_text("local curiosity")
+    store = SimpleNamespace(read=lambda name: f"doc store {name}")
+    agent = SimpleNamespace(
+        config=SimpleNamespace(agent=SimpleNamespace(workspace=tmp_path, name="hermes")),
+        doc_store=store,
+    )
+    assert _load_playbook(agent, store, "CURIOSITY") == "doc store CURIOSITY:hermes"
+
+    store_documents(tmp_path, [{"kind": "curiosity", "text": "managed curiosity"}])
+    assert _load_playbook(agent, store, "CURIOSITY") == "managed curiosity"
+    assert _load_playbook(agent, store, "HEARTBEAT") == "doc store HEARTBEAT:hermes"
