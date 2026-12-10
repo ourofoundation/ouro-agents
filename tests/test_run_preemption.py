@@ -252,6 +252,8 @@ def test_streamable_http_connect_uses_server_url(monkeypatch):
     agent.config = MagicMock()
     agent.config.agent.sandbox.mode = "local"
     agent.config.heartbeat.active_hours = None
+    agent.control = MagicMock()
+    agent.control.connection_token.return_value = None
     agent._mcp_connections = []
     agent._live_servers = {}
     agent._managed_mcp = []

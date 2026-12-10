@@ -177,6 +177,13 @@ carries names only.
 
 Set `security.ouro_tools` to `false` to refuse both.
 
+A controller can also **sign in** to a server reached by URL from the agent's
+page (OAuth). Ouro keeps the tokens and renews them; the agent is given only
+the current access token at check-in, keeps it in `protected/connections.json`
+(owner-only, hidden from the sandbox like the variables), and sends it as the
+server's `Authorization` unless the server has that header of its own. It is
+sent only to the address that was signed in to.
+
 ### Controllers and trusted people named on Ouro
 
 The same answer carries who holds a role on the agent: `controllers` (the

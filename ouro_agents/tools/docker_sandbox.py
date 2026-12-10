@@ -350,13 +350,14 @@ def _seal_args(config: SandboxConfig, workspace: Path) -> list[str]:
             args += ["--mount", f"type=bind,source={blank},target={inside},readonly"]
     # The variables the agent's controllers gave it on Ouro. Only the names in
     # ``env_allowlist`` reach the sandbox, through its environment.
-    variables = ensure_protected_dir(workspace) / "variables.json"
-    if variables.is_file():
-        blank = _blank_file(workspace)
-        args += [
-            "--mount",
-            f"type=bind,source={blank},target={mount}/protected/variables.json,readonly",
-        ]
+    # Likewise the access tokens for the tool servers they signed in to.
+    for kept in ("variables.json", "connections.json"):
+        if (ensure_protected_dir(workspace) / kept).is_file():
+            blank = _blank_file(workspace)
+            args += [
+                "--mount",
+                f"type=bind,source={blank},target={mount}/protected/{kept},readonly",
+            ]
     config_file = config.config_file
     if config_file and config_file.is_file() and (inside := target(config_file)):
         args += ["--mount", f"type=bind,source={config_file},target={inside},readonly"]

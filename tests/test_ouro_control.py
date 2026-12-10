@@ -509,3 +509,47 @@ def _tool_names(agent):
     from ouro_agents.ouro_status import build_status
 
     return [(s["name"], s["source"]) for s in build_status(agent)["tool_servers"]]
+
+
+def test_connections_signed_in_on_ouro(make_agent, tmp_path):
+    """The access token for a server a controller signed in to: kept privately,
+    given only to that server's address, and renewed without a reconnect."""
+    connections = {
+        "docs": {
+            "token": "access-token-one",
+            "resource": "https://docs.example.com",
+            "expires_at": "2030-01-01T00:00:00Z",
+        },
+        "bad name": {"token": "x", "resource": "https://x.example.com"},
+    }
+    agent, ouro = make_agent(check_in_answer(connections=connections))
+    agent.control.check_in()
+    control = agent.control
+    assert agent.changes == [{"servers"}]
+    assert set(control.connections) == {"docs"}
+    token = control.connection_token
+    assert token("docs", "https://docs.example.com/mcp") == "access-token-one"
+    # Not for another host, another name, or a look-alike host
+    assert token("docs", "https://evil.example.com/mcp") is None
+    assert token("docs", "https://docs.example.com.evil.dev/mcp") is None
+    assert token("other", "https://docs.example.com/mcp") is None
+    stored = tmp_path / "protected" / "connections.json"
+    assert stored.stat().st_mode & 0o777 == 0o600
+    agent.control.check_in()
+    assert "access-token-one" not in json.dumps(ouro.sent("/agents/check-in")[-1])
+
+    # A renewed token is used at once and reconnects nothing
+    connections["docs"]["token"] = "access-token-two"
+    ouro.answers["/agents/check-in"] = check_in_answer(connections=connections)
+    agent.control.check_in()
+    assert agent.changes == [{"servers"}]
+    assert token("docs", "https://docs.example.com/mcp") == "access-token-two"
+
+    # Kept across a restart while Ouro is away; gone when disconnected there
+    again, _ = make_agent(fail=RuntimeError("offline"))
+    assert again.control.connection_token("docs", "https://docs.example.com/") == (
+        "access-token-two"
+    )
+    ouro.answers["/agents/check-in"] = check_in_answer(connections={})
+    agent.control.check_in()
+    assert agent.changes[-1] == {"servers"} and control.connections == {}

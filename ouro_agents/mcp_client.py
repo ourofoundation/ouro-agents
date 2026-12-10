@@ -39,10 +39,10 @@ Transport = Callable[[], AbstractAsyncContextManager[tuple[Any, ...]]]
 
 @asynccontextmanager
 async def streamable_http_transport(
-    url: str, headers: dict[str, str] | None = None
+    url: str, headers: dict[str, str] | None = None, auth: Any = None
 ) -> AsyncIterator[tuple[Any, ...]]:
     async with (
-        create_mcp_http_client(headers=headers) as http_client,
+        create_mcp_http_client(headers=headers, auth=auth) as http_client,
         streamable_http_client(url, http_client=http_client) as streams,
     ):
         yield streams

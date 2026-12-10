@@ -172,6 +172,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+try:  # The HTTP client the MCP SDK uses
+    from httpx2 import Auth as _HttpAuth
+except ImportError:  # pragma: no cover - older SDKs
+    from httpx import Auth as _HttpAuth
+
+
+class _ConnectionAuth(_HttpAuth):
+    """Sends the access token a controller's sign-in on Ouro gave the server,
+    read at each request so a renewed one is used without reconnecting."""
+
+    def __init__(self, token: Callable[[], str | None]):
+        self._token = token
+
+    def auth_flow(self, request):
+        token = self._token()
+        if token:
+            request.headers["Authorization"] = f"Bearer {token}"
+        yield request
+
+
 def _connect_error(exc: BaseException) -> str:
     """Why a tool server didn't connect, in a line a controller can act on."""
     while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
@@ -179,7 +199,7 @@ def _connect_error(exc: BaseException) -> str:
     status = getattr(getattr(exc, "response", None), "status_code", None)
     if isinstance(status, int):
         hint = {
-            401: " (it wants a credential: check the headers and their variables)",
+            401: " (it wants a sign-in or a key: connect it on Ouro, or check its headers)",
             403: " (the credential isn't allowed in)",
             404: " (nothing at that URL)",
         }.get(status, "")
@@ -1462,7 +1482,13 @@ class OuroAgent:
         with self._servers_lock:
             wanted, errors = self._wanted_servers()
             marks = {
-                name: hashlib.sha256(server.model_dump_json().encode()).hexdigest()
+                # Signing in or out on Ouro reconnects it; a renewed token doesn't
+                name: hashlib.sha256(
+                    (
+                        server.model_dump_json()
+                        + str(bool(self.control.connection_token(name, server.url)))
+                    ).encode()
+                ).hexdigest()
                 for name, server in wanted.items()
             }
             for name in [
@@ -1957,10 +1983,21 @@ class OuroAgent:
                 headers = dict(server.headers or {}) or (
                     {"Authorization": f"Bearer {api_key}"} if api_key else None
                 )
-                connection = MCPConnection(
-                    partial(streamable_http_transport, server.url, headers),
-                    connect_timeout=connect_timeout,
-                )
+                # Signed in to on Ouro, unless it has an Authorization of its own
+                signed_in = not any(
+                    key.lower() == "authorization" for key in headers or {}
+                ) and bool(self.control.connection_token(server.name, server.url))
+                transport = partial(streamable_http_transport, server.url, headers)
+                if signed_in:
+                    transport = partial(
+                        transport,
+                        auth=_ConnectionAuth(
+                            partial(
+                                self.control.connection_token, server.name, server.url
+                            )
+                        ),
+                    )
+                connection = MCPConnection(transport, connect_timeout=connect_timeout)
                 tools = connection.open()
                 self._mcp_locks.register_http(server.name)
         except BaseException as exc:

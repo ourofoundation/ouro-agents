@@ -33,6 +33,7 @@ from .ouro_settings import (
     changed_areas,
     clean_roles,
     clean_settings,
+    clean_connections,
     clean_variables,
     fill,
     local_snapshot,
@@ -229,6 +230,12 @@ class OuroControl:
         # What the machine's own environment sets; Ouro never replaces these
         self._local_env = frozenset(os.environ)
         self.variables: dict[str, str] = {}
+        # Tool servers a controller signed in to on Ouro: {name: {token, resource}}
+        self.connections: dict[str, dict[str, str]] = (
+            clean_connections(_load_json(self._root / "connections.json"))
+            if self.accepts_tools
+            else {}
+        )
         self._set_variables(
             clean_variables(_load_json(self._variables_file))
             if self.accepts_tools
@@ -333,7 +340,7 @@ class OuroControl:
             if name not in self._local_env:
                 os.environ[name] = value
         self.variables = variables
-        set_known_secrets(variables.values())
+        self._known_secrets()
 
     def apply_variables(self, raw: Any) -> bool:
         """Take the variables Ouro sent. True if anything changed."""
@@ -348,6 +355,55 @@ class OuroControl:
         self._set_variables(variables)
         logger.info("Variables from Ouro: %s", ", ".join(sorted(variables)) or "none")
         return True
+
+    # -- Connections ---------------------------------------------------------
+
+    @property
+    def _connections_file(self) -> Path:
+        """Kept like the variables: private, and sealed from the sandbox."""
+        return self._root / "connections.json"
+
+    def _known_secrets(self) -> None:
+        set_known_secrets(
+            [*self.variables.values()]
+            + [c["token"] for c in self.connections.values()]
+        )
+
+    def connection_token(self, name: str, url: str | None) -> str | None:
+        """The access token for the tool server ``name``, if a controller
+        signed in to it on Ouro and it is still at the address they signed in
+        to. Read at each request, so a renewed token needs no reconnect."""
+        connection = self.connections.get(name)
+        if not connection or not url:
+            return None
+        from urllib.parse import urlsplit
+
+        there, here = urlsplit(connection["resource"]), urlsplit(url)
+        same = (there.scheme, there.netloc.lower()) == (here.scheme, here.netloc.lower())
+        within = (here.path or "/").startswith(there.path.rstrip("/") or "/")
+        return connection["token"] if same and within else None
+
+    def apply_connections(self, raw: Any) -> bool:
+        """Take the connections Ouro sent. True if a server gained or lost
+        one; a renewed token alone changes nothing that needs reconnecting."""
+        connections = clean_connections(raw) if self.accepts_tools else {}
+        if connections == self.connections:
+            return False
+        changed = {
+            name: c["resource"] for name, c in connections.items()
+        } != {name: c["resource"] for name, c in self.connections.items()}
+        _store(
+            self._connections_file,
+            json.dumps(connections, indent=2, sort_keys=True),
+            private=True,
+        )
+        self.connections = connections
+        self._known_secrets()
+        if changed:
+            logger.info(
+                "Signed in on Ouro to: %s", ", ".join(sorted(connections)) or "nothing"
+            )
+        return changed
 
     # -- Roles ---------------------------------------------------------------
 
@@ -402,6 +458,8 @@ class OuroControl:
         # An Ouro that doesn't send variables yet takes none away
         if "variables" in answer and self.apply_variables(answer["variables"]):
             changed.add("variables")
+        if "connections" in answer and self.apply_connections(answer["connections"]):
+            changed.add("servers")
         settings = clean_settings(answer.get("settings"))
         if not self.accepts_tools:
             self._keep_local_servers(settings)

@@ -263,6 +263,25 @@ def clean_variables(raw: Any) -> dict[str, str]:
     return variables
 
 
+def clean_connections(raw: Any) -> dict[str, dict[str, str]]:
+    """Tool servers a controller signed in to on Ouro, by name: ``{"token",
+    "resource"}``, the access token and the URL it is good for."""
+    connections: dict[str, dict[str, str]] = {}
+    for name, value in raw.items() if isinstance(raw, dict) else ():
+        token = value.get("token") if isinstance(value, dict) else None
+        resource = value.get("resource") if isinstance(value, dict) else None
+        if (
+            isinstance(name, str)
+            and _SERVER_NAME_RE.match(name)
+            and _line(token, 8000)
+            and token
+            and isinstance(resource, str)
+            and _SERVER_URL_RE.match(resource)
+        ):
+            connections[name] = {"token": token, "resource": resource}
+    return connections
+
+
 def fill(text: str, values: Any) -> tuple[str, list[str]]:
     """``text`` with each ``${NAME}`` filled from ``values``, and the names
     that have no value there."""
