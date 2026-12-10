@@ -233,6 +233,7 @@ class ControllerQuestionManager:
         store: RunLogStore,
         fast_wait_seconds: float = 90.0,
         remember_direction: Optional[Callable[..., bool]] = None,
+        on_change: Optional[Callable[[], None]] = None,
     ) -> None:
         self.agent_name = agent_name
         self.org_id = org_id
@@ -242,9 +243,20 @@ class ControllerQuestionManager:
         self.store = store
         self.fast_wait_seconds = fast_wait_seconds
         self._remember_direction = remember_direction
+        self._on_change = on_change
         self.broker = ControllerDecisionBroker()
         self._conversation_lock = threading.RLock()
         self._conversation_cache: dict[str, str] = {}
+
+    def _changed(self) -> None:
+        """A question was asked, answered or settled: tell whoever listens
+        (the agent sends it to Ouro at once). Never raises."""
+        if self._on_change is None:
+            return
+        try:
+            self._on_change()
+        except Exception:
+            logger.debug("Controller question change hook failed", exc_info=True)
 
     @property
     def available(self) -> bool:
@@ -398,9 +410,11 @@ class ControllerQuestionManager:
             self.store.update_controller_question(
                 question_id, status="failed", error=str(exc)
             )
+            self._changed()
             logger.warning("Failed to send controller question", exc_info=True)
             return json.dumps({"status": "error", "error": str(exc)})
 
+        self._changed()
         try:
             answer = self.broker.wait(
                 question_id,
@@ -409,9 +423,11 @@ class ControllerQuestionManager:
             )
         except RunCancelled:
             self.store.update_controller_question(question_id, status="cancelled")
+            self._changed()
             raise
         if answer is not None:
             self.store.update_controller_question(question_id, status="completed")
+            self._changed()
             refreshed = self.store.get_controller_question(question_id) or {
                 **record.__dict__,
                 "answer": answer,
@@ -486,6 +502,7 @@ class ControllerQuestionManager:
 
         refreshed = self.store.get_controller_question(question["question_id"]) or question
         live = self.broker.resolve(question["question_id"], text.strip())
+        self._changed()
         return ControllerReplyResolution(
             handled=True,
             question=refreshed,
@@ -493,7 +510,10 @@ class ControllerQuestionManager:
         )
 
     def claim_for_resume(self, question_id: str) -> Optional[dict]:
-        return self.store.claim_controller_question_for_resume(question_id)
+        claimed = self.store.claim_controller_question_for_resume(question_id)
+        if claimed is not None:
+            self._changed()
+        return claimed
 
     def mark_resume_result(
         self, question_id: str, *, result: Optional[str] = None, error: Optional[str] = None
@@ -504,6 +524,7 @@ class ControllerQuestionManager:
             result=result,
             error=error,
         )
+        self._changed()
         if error is None:
             question = self.store.get_controller_question(question_id)
             if question is not None:

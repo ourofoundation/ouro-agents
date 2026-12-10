@@ -71,6 +71,14 @@ tick_id)` and `run_steps(run_id)`.
 answers, origin/resume linkage, and completion state. It is separate from
 `runs` because a question can outlive the run that asked it.
 
+Every question (whichever run asked it) also goes to the agent's owner and
+controllers on Ouro at each check-in (`POST /agents/decisions`, see
+`report_decisions` in `ouro_agents/run_report.py`), clipped and with secrets
+masked, and again whenever it changes (answered, resumed, completed). The agent
+page shows the open ones and the history on its Overview tab.
+`ouro_decision_uploads` records which change of each question Ouro has.
+`report_to_ouro: "off"` sends none.
+
 `action_gate_observations` records the run id, tool name, and coarse risk
 category for observe-mode gates. Tool arguments are intentionally not stored.
 

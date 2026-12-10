@@ -307,9 +307,10 @@ class OuroControl:
 
     def check_in(self) -> bool:
         """Report to Ouro and take what the controllers keep there, then send
-        runs Ouro doesn't have yet. True when someone operates the agent.
-        Never raises; a failed check-in leaves everything as it was."""
-        from .run_report import report_runs
+        runs and controller decisions Ouro doesn't have yet. True when someone
+        operates the agent. Never raises; a failed check-in leaves everything
+        as it was."""
+        from .run_report import report_decisions, report_runs
 
         with self._lock:
             try:
@@ -317,6 +318,7 @@ class OuroControl:
             except Exception as exc:
                 logger.debug("Check-in with Ouro failed: %s", exc, exc_info=True)
         report_runs(self.agent)
+        report_decisions(self.agent)
         return self.operated
 
     def _check_in(self) -> None:

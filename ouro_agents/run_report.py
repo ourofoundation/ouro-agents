@@ -283,6 +283,132 @@ def _report_runs(agent: Any, *, with_steps: bool) -> int:
     return kept_total
 
 
+# -- Controller decisions ------------------------------------------------------
+
+_DECISION_BATCH = 50
+_DECISION_STATUSES = frozenset(
+    {"waiting", "answered", "resuming", "completed", "failed", "cancelled", "resume_failed"}
+)
+_DECISION_CAPS = {
+    "question": 4_000,
+    "context": 4_000,
+    "recommendation": 2_000,
+    "proposed_action": 2_000,
+    "answer": 8_000,
+    "result": 8_000,
+    "error": 2_000,
+}
+
+
+def build_decision(row: dict, secrets: list[str]) -> Optional[dict]:
+    """A controller question (a ``controller_questions`` row) as Ouro takes
+    it, or None when it can't be sent."""
+    question_id = _uuid(row.get("question_id"))
+    status = row.get("status")
+    if question_id is None or status not in _DECISION_STATUSES:
+        return None
+    text = {
+        key: mask_text(_clip(row.get(key) or None, cap), secrets)
+        for key, cap in _DECISION_CAPS.items()
+    }
+    if not text["question"]:
+        return None
+    return {
+        "question_id": question_id,
+        "origin_run_id": _uuid(row.get("origin_run_id")),
+        "origin_mode": str(row.get("origin_mode") or "").lower() or None,
+        "resume_run_id": _uuid(row.get("resume_run_id")),
+        "team_id": _uuid(row.get("team_id")),
+        "controller_user_id": _uuid(row.get("controller_user_id")),
+        "conversation_id": _uuid(row.get("conversation_id")),
+        **text,
+        "options": [
+            mask_text(_clip(str(option), 500), secrets)
+            for option in (row.get("options") or [])[:20]
+            if str(option).strip()
+        ],
+        "status": status,
+        "created_at": row.get("created_at"),
+        "answered_at": row.get("answered_at") or None,
+        "updated_at": row.get("updated_at"),
+    }
+
+
+_decision_lock = threading.Lock()
+
+
+def report_decisions_soon(agent: Any) -> None:
+    """Send changed controller questions now, in the background, so the
+    agent's page shows a question the moment it's asked or answered rather
+    than at the next check-in."""
+    threading.Thread(
+        target=report_decisions, args=(agent,), name="send-decisions", daemon=True
+    ).start()
+
+
+def report_decisions(agent: Any) -> int:
+    """Send the questions the agent put to its controllers (``ask_controller``)
+    that Ouro lacks or has an older change of. Returns how many it kept.
+
+    Every question goes, whichever run asked it: the controllers already have
+    it in their conversation with the agent, and only they read it on Ouro.
+    Never raises; what couldn't be sent is tried again next time.
+    """
+    if agent.config.run_log.report_to_ouro == "off" or not agent.control.operated:
+        return 0
+    # One send at a time; a change made meanwhile goes with the next one
+    if not _decision_lock.acquire(timeout=30):
+        return 0
+    try:
+        return _report_decisions(agent)
+    except Exception as exc:
+        logger.debug("Sending decisions to Ouro failed: %s", exc, exc_info=True)
+        return 0
+    finally:
+        _decision_lock.release()
+
+
+def _report_decisions(agent: Any) -> int:
+    store = agent._run_log
+    secrets = env_secrets()
+    kept_total = 0
+    for _ in range(_MAX_BATCHES):
+        rows = store.controller_questions_for_ouro(limit=_DECISION_BATCH)
+        if not rows:
+            break
+        batch: list[dict] = []
+        version: dict[str, str] = {}  # as sent -> updated_at
+        local_ids: dict[str, str] = {}  # as sent -> as the run log has it
+        unsendable: dict[str, str] = {}
+        for row in rows:
+            decision = build_decision(row, secrets)
+            if decision is None:
+                unsendable[row["question_id"]] = row["updated_at"]
+                continue
+            batch.append(decision)
+            version[decision["question_id"]] = row["updated_at"]
+            local_ids[decision["question_id"]] = row["question_id"]
+        store.mark_decisions_sent(unsendable)
+        if not batch:
+            if unsendable:
+                continue
+            break
+        data = call(agent._get_ouro_client(), "/agents/decisions", {"decisions": batch})
+        ids = data.get("decisions") if isinstance(data, dict) else None
+        kept = {
+            local_ids[str(qid)]: version[str(qid)]
+            for qid in ids or []
+            if str(qid) in local_ids
+        }
+        store.mark_decisions_sent(kept)
+        kept_total += len(kept)
+        if len(kept) < len(batch):
+            break  # Ouro stopped taking them (no longer operated): stop for now
+    if kept_total:
+        logger.info("Sent %d controller decision(s) to Ouro", kept_total)
+    return kept_total
+
+
 # -- Runs as they run ----------------------------------------------------------
 
 

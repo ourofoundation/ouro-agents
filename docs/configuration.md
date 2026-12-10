@@ -584,6 +584,9 @@ private Ouro conversation containing the agent and controller.
 Questions and answers are persisted in the `controller_questions` table beside
 run history. Quick answers bypass normal message pooling so the same agent loop
 continues while its model context and prompt-cache prefix are still warm.
+They also go to the agent's page on Ouro at each check-in (unless
+`run_log.report_to_ouro` is `off`), where its owner and controllers see what's
+still open and every past decision.
 
 ## `display`
 

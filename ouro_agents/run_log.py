@@ -15,6 +15,8 @@ The schema has two core run tables plus small controller-workflow tables:
 - ``controller_questions`` — cross-run controller decisions and resume state.
 - ``action_gate_observations`` — argument-free observe-mode gate hits.
 - ``ouro_run_uploads`` — which runs were already sent to Ouro (``run_report``).
+- ``ouro_decision_uploads`` — which controller questions Ouro has, as of
+  which change (``run_report.report_decisions``).
 
 Writes are best-effort: a logging failure must never break a run.
 """
@@ -419,6 +421,13 @@ CREATE TABLE IF NOT EXISTS action_gate_observations (
 CREATE TABLE IF NOT EXISTS ouro_run_uploads (
     run_id TEXT PRIMARY KEY,
     outcome TEXT NOT NULL,
+    uploaded_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ouro_decision_uploads (
+    question_id TEXT PRIMARY KEY,
+    -- The question's updated_at when Ouro took it; a later change sends it again
+    updated_at TEXT NOT NULL,
     uploaded_at TEXT NOT NULL
 );
 
@@ -1159,6 +1168,37 @@ class RunLogStore:
                 self._conn.commit()
         except Exception:
             logger.warning("Failed to record runs sent to Ouro", exc_info=True)
+
+    def controller_questions_for_ouro(self, *, limit: int = 50) -> list[dict]:
+        """Controller questions Ouro lacks, or has an older change of, oldest
+        change first."""
+        if not self.enabled or self._conn is None:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT q.* FROM controller_questions q "
+                "LEFT JOIN ouro_decision_uploads u ON u.question_id = q.question_id "
+                "WHERE u.question_id IS NULL OR u.updated_at <> q.updated_at "
+                "ORDER BY q.updated_at ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [self._decode_controller_question(row) for row in rows if row]
+
+    def mark_decisions_sent(self, sent: dict[str, str]) -> None:
+        """Remember which change of each question Ouro has: {question_id: updated_at}."""
+        if not self.enabled or self._conn is None or self.readonly or not sent:
+            return
+        now = _utc_now_iso()
+        try:
+            with self._lock:
+                self._conn.executemany(
+                    "INSERT OR REPLACE INTO ouro_decision_uploads "
+                    "(question_id, updated_at, uploaded_at) VALUES (?, ?, ?)",
+                    [(qid, updated, now) for qid, updated in sent.items()],
+                )
+                self._conn.commit()
+        except Exception:
+            logger.warning("Failed to record decisions sent to Ouro", exc_info=True)
 
     def stats_by_mode(self, *, since: Optional[str] = None) -> list[dict]:
         """Aggregate run counts, cost, tokens, and failures grouped by mode."""

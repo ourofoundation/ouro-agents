@@ -9,8 +9,14 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from ouro_agents.run_log import RunRecord, RunStepRecord
-from ouro_agents.run_report import RunSender, build_run, report_runs
+from ouro_agents.run_log import ControllerQuestionRecord, RunRecord, RunStepRecord
+from ouro_agents.run_report import (
+    RunSender,
+    build_decision,
+    build_run,
+    report_decisions,
+    report_runs,
+)
 
 
 def _iso(minutes_ago: int = 0) -> str:
@@ -295,3 +301,94 @@ def test_sender_shows_the_run_then_sends_it_finished(operated):
     finished = ouro.sent("/agents/runs")[-1]["runs"][0]
     assert finished["run_id"] == record.run_id and finished["status"] == "success"
     assert server.steps == []
+
+
+# -- Controller decisions ------------------------------------------------------
+
+
+def _question(**kw) -> ControllerQuestionRecord:
+    return ControllerQuestionRecord(
+        question_id=kw.pop("question_id", str(uuid.uuid4())),
+        agent_name="hermes",
+        origin_run_id=kw.pop("origin_run_id", str(uuid.uuid4())),
+        origin_mode=kw.pop("origin_mode", "heartbeat"),
+        controller_user_id=str(uuid.uuid4()),
+        conversation_id=str(uuid.uuid4()),
+        question=kw.pop("question", "Publish the leaderboard post now?"),
+        options=kw.pop("options", ["Publish now", "Wait for DFT"]),
+        recommendation="Wait for DFT",
+        **kw,
+    )
+
+
+def _keep_decisions(keep=None):
+    def answer(body):
+        ids = [d["question_id"] for d in body["decisions"]]
+        return {"decisions": ids if keep is None else keep(ids)}
+
+    return answer
+
+
+def test_build_decision_masks_and_refuses_bad_rows():
+    row = {
+        "question_id": str(uuid.uuid4()),
+        "origin_run_id": "not-a-uuid",
+        "origin_mode": "Heartbeat",
+        "question": "Use token=abcd1234efgh5678 to post?",
+        "options": ["Yes", "", "No"],
+        "status": "waiting",
+        "created_at": _iso(),
+        "updated_at": _iso(),
+    }
+    decision = build_decision(row, secrets=[])
+    assert decision["question"] == "Use token=[redacted] to post?"
+    assert decision["options"] == ["Yes", "No"]
+    assert decision["origin_run_id"] is None
+    assert decision["origin_mode"] == "heartbeat"
+    assert build_decision({**row, "status": "unknown"}, secrets=[]) is None
+    assert build_decision({**row, "question_id": "x"}, secrets=[]) is None
+
+
+def test_sends_decisions_again_only_when_they_change(operated):
+    agent, ouro = operated()
+    ouro.answers["/agents/decisions"] = _keep_decisions()
+    store = agent._run_log
+    asked = _question()
+    # Chat runs' questions go too: only controllers read them
+    store.create_controller_question(asked)
+    store.create_controller_question(_question(origin_mode="chat"))
+
+    assert report_decisions(agent) == 2
+    (body,) = ouro.sent("/agents/decisions")
+    sent = {d["question_id"]: d for d in body["decisions"]}
+    assert sent[asked.question_id]["status"] == "waiting"
+    assert sent[asked.question_id]["options"] == ["Publish now", "Wait for DFT"]
+
+    # Nothing changed: nothing sent
+    assert report_decisions(agent) == 0
+    assert len(ouro.sent("/agents/decisions")) == 1
+
+    # Answered: sent again with the answer
+    time.sleep(0.001)
+    assert store.answer_controller_question(asked.question_id, answer="Wait.")
+    assert report_decisions(agent) == 1
+    (decision,) = ouro.sent("/agents/decisions")[-1]["decisions"]
+    assert decision["status"] == "answered"
+    assert decision["answer"] == "Wait."
+
+
+def test_decisions_not_operated_off_or_not_kept(operated):
+    agent, ouro = operated()
+    ouro.answers["/agents/decisions"] = _keep_decisions(lambda ids: [])
+    agent._run_log.create_controller_question(_question())
+    agent.control.operated = False
+    assert report_decisions(agent) == 0
+    assert ouro.sent("/agents/decisions") == []
+    agent.control.operated = True
+    agent.config.run_log.report_to_ouro = "off"
+    assert report_decisions(agent) == 0
+    assert ouro.sent("/agents/decisions") == []
+    agent.config.run_log.report_to_ouro = "live"
+    assert report_decisions(agent) == 0
+    assert report_decisions(agent) == 0
+    assert len(ouro.sent("/agents/decisions")) == 2  # retried, not marked as sent

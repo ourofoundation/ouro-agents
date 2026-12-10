@@ -20,7 +20,9 @@ from ouro_agents.run_log import ControllerQuestionRecord, RunLogStore
 from ouro_agents.security.action_gates import observed_action_category
 
 
-def _manager(tmp_path, *, fast_wait_seconds=1.0, remember_direction=None):
+def _manager(
+    tmp_path, *, fast_wait_seconds=1.0, remember_direction=None, on_change=None
+):
     store = RunLogStore(tmp_path / "runs.db")
     manager = ControllerQuestionManager(
         agent_name="hermes",
@@ -31,6 +33,7 @@ def _manager(tmp_path, *, fast_wait_seconds=1.0, remember_direction=None):
         store=store,
         fast_wait_seconds=fast_wait_seconds,
         remember_direction=remember_direction,
+        on_change=on_change,
     )
     sent: list[tuple[str, str]] = []
     manager._send_message = lambda conversation_id, text: sent.append(
@@ -121,6 +124,63 @@ def test_timeout_remains_durable_and_late_answer_can_be_claimed(tmp_path):
     assert claimed is not None
     assert claimed["status"] == "resuming"
     assert manager.claim_for_resume(question_id) is None
+
+
+def test_each_change_to_a_question_is_signalled(tmp_path):
+    """The agent sends a question to Ouro as it changes, so its page shows
+    it asked, answered and settled without waiting for a check-in."""
+    statuses: list[str] = []
+    store_ref: dict = {}
+
+    def changed():
+        rows = store_ref["store"].recent_controller_questions(days=1, limit=1)
+        statuses.append(rows[0]["status"] if rows else "?")
+
+    def boom():
+        raise RuntimeError("hook failed")
+
+    manager, store, _sent = _manager(
+        tmp_path, fast_wait_seconds=0.01, on_change=changed
+    )
+    store_ref["store"] = store
+    with bind_run_context(RunContext(run_id="run-3", mode="heartbeat")):
+        result = json.loads(
+            manager.ask(
+                question="Publish this claim?",
+                options=["Publish", "Hold"],
+                recommendation="Hold",
+                cancellation_token=None,
+                context="",
+                proposed_action="",
+                preferred_conversation_id="conv-1",
+            )
+        )
+    question_id = result["question_id"]
+    manager.resolve_reply(
+        conversation_id="conv-1",
+        controller_user_id="controller-1",
+        text=f"Decision {question_id[:8]}: Hold",
+        message_id="message-3",
+    )
+    manager.claim_for_resume(question_id)
+    manager.mark_resume_result(question_id, result="Held it.")
+    assert statuses == ["waiting", "answered", "resuming", "completed"]
+
+    # A failing hook never breaks the workflow
+    manager._on_change = boom
+    with bind_run_context(RunContext(run_id="run-4", mode="heartbeat")):
+        again = json.loads(
+            manager.ask(
+                question="Delete the old leaderboard draft entirely?",
+                options=["Delete", "Keep"],
+                recommendation="Keep",
+                cancellation_token=None,
+                context="",
+                proposed_action="",
+                preferred_conversation_id="conv-1",
+            )
+        )
+    assert again["status"] == "waiting"
 
 
 def test_duplicate_answer_message_is_consumed_without_second_resume(tmp_path):

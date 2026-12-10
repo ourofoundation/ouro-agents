@@ -288,6 +288,11 @@ class OuroAgent:
         # is still set on the agent for the duration of a heartbeat cycle.
         run_log_path = config.run_log.path or protected_runs_db(self._workspace)
         self._run_log = RunLogStore(run_log_path, enabled=config.run_log.enabled)
+        def _decisions_changed() -> None:
+            from .run_report import report_decisions_soon
+
+            report_decisions_soon(self)
+
         self._controller_questions = ControllerQuestionManager(
             agent_name=config.agent.name,
             org_id=config.agent.org_id or "",
@@ -299,6 +304,8 @@ class OuroAgent:
             store=self._run_log,
             fast_wait_seconds=config.ask_controller.fast_wait_seconds,
             remember_direction=self._remember_controller_direction,
+            # Show it on the agent's page on Ouro at once, not at the next check-in
+            on_change=_decisions_changed,
         )
         self._current_tick_id: Optional[str] = None
 
