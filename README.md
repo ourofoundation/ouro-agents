@@ -154,6 +154,21 @@ workspace/
 
 See [docs/workspace.md](docs/workspace.md).
 
+### Local files or Ouro: one or the other
+
+An unclaimed agent runs on its workspace files and config file; edit them
+directly. Once an agent is claimed on Ouro (`ouro-agents claim`), whatever its
+controllers keep on Ouro wins: soul, heartbeat and curiosity playbooks,
+skills and settings. Its local files are only reported, never overwritten,
+and `MANAGED_ON_OURO.md` in the workspace lists which ones Ouro overrides.
+"Keep all on Ouro" on the agent's Instructions tab moves the rest over.
+
+To change a claimed agent from your own tools (Claude Code, scripts), use
+ouro-py: `ouro agent pull <agent>` writes its setup to a folder,
+`ouro agent propose <folder> -m "..."` sends what you changed, and a
+controller approves it on the agent's page. Nothing reaches the agent before
+that.
+
 ## Configuration at a glance
 
 Minimal `agent.json` shape (full reference in

@@ -83,6 +83,32 @@ def test_a_failed_check_in_keeps_what_was_pulled_before(make_agent, tmp_path):
     assert {"documents"} in agent.changes
 
 
+def test_workspace_says_which_files_ouro_overrides(make_agent, tmp_path):
+    (tmp_path / "SOUL.md").write_text("local soul")
+    agent, ouro = make_agent(check_in_answer(documents=[_soul()]))
+    agent.control.check_in()
+    note = (tmp_path / "MANAGED_ON_OURO.md").read_text()
+    assert "- SOUL.md" in note and "HEARTBEAT.md" not in note
+
+    # Nothing managed any more: the note goes
+    ouro.answers["/agents/check-in"] = check_in_answer()
+    agent.control.check_in()
+    assert not (tmp_path / "MANAGED_ON_OURO.md").exists()
+
+
+def test_managed_note_replaces_a_link_instead_of_writing_through_it(
+    make_agent, tmp_path
+):
+    outside = tmp_path.parent / f"{tmp_path.name}-host-file"
+    outside.write_text("host file")
+    (tmp_path / "MANAGED_ON_OURO.md").symlink_to(outside)
+    agent, ouro = make_agent(check_in_answer(documents=[_soul()]))
+    agent.control.check_in()
+    assert outside.read_text() == "host file"
+    note = tmp_path / "MANAGED_ON_OURO.md"
+    assert not note.is_symlink() and "SOUL.md" in note.read_text()
+
+
 def test_curiosity_playbook_is_reported_and_kept_like_the_heartbeat(
     make_agent, tmp_path
 ):

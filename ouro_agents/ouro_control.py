@@ -195,7 +195,76 @@ def store_documents(workspace: Path | str, documents: Any) -> bool:
             logger.info("Skill %s is %s managed on Ouro", name, state)
     if changed:
         invalidate_skill_cache(Path(workspace))
+    write_managed_note(workspace)
     return changed
+
+
+MANAGED_NOTE = "MANAGED_ON_OURO.md"
+
+
+def write_managed_note(workspace: Path | str) -> None:
+    """Say in the workspace which of its files Ouro overrides.
+
+    For anyone who opens the workspace and edits SOUL.md wondering why nothing
+    changes. Only a pointer: the agent runs on the copies it keeps under the
+    protected directory. Removed once Ouro manages nothing.
+    """
+    from .skills import managed_skills_dir
+
+    files = [
+        name
+        for kind, name in INSTRUCTION_FILES.items()
+        if managed_text(workspace, kind) is not None
+    ]
+    directory = managed_skills_dir(workspace)
+    skills = sorted(p.stem for p in directory.glob("*.md")) if directory.exists() else []
+    text = None
+    if files or skills:
+        lines = [
+            "# Managed on Ouro",
+            "",
+            "This agent's controllers keep these on Ouro, and the agent runs on",
+            "Ouro's copy, not the file here. Editing the file here changes nothing.",
+            "Change them on the agent's page on Ouro, or propose a change with",
+            "`ouro agent pull` and `ouro agent propose`.",
+            "",
+            *(f"- {name}" for name in files),
+            *(f"- skill: {name}" for name in skills),
+            "",
+        ]
+        text = "\n".join(lines)
+    try:
+        _write_in_workspace(Path(workspace) / MANAGED_NOTE, text)
+    except OSError as exc:
+        logger.debug("Couldn't write %s: %s", MANAGED_NOTE, exc)
+
+
+def _write_in_workspace(path: Path, text: str | None) -> None:
+    """Write or remove a file the agent's own tools can also touch.
+
+    Never follows a link: code in the sandbox could leave one in its place
+    pointing at a file of the host's.
+    """
+    try:
+        old = None if path.is_symlink() else path.read_text()
+    except FileNotFoundError:
+        old = None
+    if old == text and not path.is_symlink():
+        return
+    if text is None:
+        if path.is_symlink() or path.exists():
+            path.unlink()
+        return
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        # Replaces a link at `path` itself, not what it points at
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 # -- The agent's state on Ouro -------------------------------------------------

@@ -986,6 +986,9 @@ class OuroAgent:
             " ".join(f"{name}={ms:.1f}" for name, ms in timings.items()),
         )
 
+        # Read again for every run, so an edit to the agent's own SOUL.md
+        # applies without a restart (the copy kept on Ouro still wins)
+        self.soul = effective_text(self.config.agent.workspace, "soul")
         return {
             "soul": self.soul,
             "notes": notes_text,
