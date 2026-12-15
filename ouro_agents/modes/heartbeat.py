@@ -977,7 +977,10 @@ def format_inbox_items(items: list[dict[str, Any]]) -> str:
         description = item.get("description")
         if isinstance(description, dict):
             description = description.get("text") or ""
-        description = description or "(no description)"
+        name = str(item.get("name") or "").strip()
+        if name and description and not description.startswith(name):
+            description = f"{name}: {description}"
+        description = description or name or "(no description)"
         details = []
         if item.get("inbox_source") == "assigned":
             details.append("assigned to you")
@@ -1293,7 +1296,10 @@ def _build_curiosity_playbook(playbook: str, inbox: list[dict[str, Any]]) -> str
         return playbook
     lines = []
     for item in inbox[:3]:
-        description = str(item.get("description") or "").strip()
+        description = item.get("description")
+        if isinstance(description, dict):
+            description = description.get("text") or ""
+        description = str(item.get("name") or description or "").strip()
         if description:
             lines.append(f"- {description}")
     section = (

@@ -578,7 +578,8 @@ def build_quest_history_context(
         done = sum(1 for i in items if i.get("status") in ("done", "skipped"))
         status = quest_status(quest) or "unknown"
         item_bits = [
-            clip_text(i.get("description"), 90) for i in items[:6]
+            clip_text(i.get("name") or i.get("description"), 90)
+            for i in items[:6]
         ]
         items_line = "; ".join(item_bits) if item_bits else "(no items)"
         if len(items) > 6:
