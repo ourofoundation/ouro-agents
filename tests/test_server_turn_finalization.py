@@ -175,3 +175,113 @@ def test_result_ready_fallback_when_nothing_streamed(monkeypatch):
     assert (
         publisher.emit_llm_response_end.call_args.kwargs["message_id"] == "stream-1"
     )
+
+
+def test_paid_reply_reports_only_delivered_work(monkeypatch):
+    import asyncio
+    from ouro_agents.observer import CompositeAgentObserver
+
+    from ouro_agents import server
+    from ouro_agents.events import build_event_run_context
+
+    event = build_event_run_context(
+        {
+            "event": "new-message",
+            "user_id": "agent",
+            "data": {
+                "id": "request",
+                "turn_id": "different-turn",
+                "conversation_id": "room",
+                "text": "hello",
+                "chat_reservation": {"hold_id": "hold", "amount_cents": 100},
+            },
+        }
+    )
+    publisher = MagicMock()
+    observer = ServerAgentObserver(event, "reply", "turn", publisher)
+    monkeypatch.setattr(server, "agent_instance", MagicMock())
+    messages = MagicMock()
+    monkeypatch.setattr(server, "Messages", lambda _: messages)
+    monkeypatch.setattr(
+        server, "content_from_markdown", lambda *_: MagicMock(text="answer", json={})
+    )
+    report = MagicMock(side_effect=[RuntimeError("lost response"), {}, {}, {}, {}])
+    monkeypatch.setattr("ouro_agents.ouro_control.call", report)
+    CompositeAgentObserver(observer).on_run_cost(0.023)
+    observer.on_result_ready("answer")
+    assert messages.create.call_args.kwargs["metadata"] == {
+        "turn_final": True,
+        "in_reply_to": "request",
+    }
+    asyncio.run(server._report_chat_usage(observer, True))
+    assert report.call_count == 2
+    assert report.call_args_list[0] == report.call_args_list[1]
+    assert report.call_args.args[1:] == (
+        "/agents/chat-usage",
+        {"hold_id": "hold", "reply_id": "reply", "cost_usd": 0.023},
+    )
+    for completed, cost in [(False, 0.023), (True, None)]:
+        observer.on_run_cost(cost)
+        asyncio.run(server._report_chat_usage(observer, completed))
+        assert report.call_args.args[2] == {"hold_id": "hold", "cost_usd": 0}
+    observer.on_run_cost(0.023)
+    observer.persisted_message_ref.clear()
+    asyncio.run(server._report_chat_usage(observer, True))
+    assert report.call_args.args[2] == {"hold_id": "hold", "cost_usd": 0}
+    free, _ = _observer()
+    asyncio.run(server._report_chat_usage(free, True))
+    assert report.call_count == 5
+
+
+def test_paid_webhook_runs_separately_and_reports_the_persisted_reply(monkeypatch):
+    import asyncio
+
+    from fastapi import BackgroundTasks
+    from ouro_agents import server
+
+    agent = MagicMock(own_user_id="agent")
+    agent.resolve_controller_reply.return_value = None
+
+    async def run(*, observer, **kwargs):
+        observer.on_intermediate_end("answer", "The answer", turn_final=True)
+        observer.on_result_ready("The answer")
+        observer.on_run_cost(0.1 + 0.2)
+        return "The answer"
+
+    agent.run = run
+    monkeypatch.setattr(server, "agent_instance", agent)
+    monkeypatch.setattr(server, "reply_publisher", MagicMock())
+    monkeypatch.setattr(server, "event_pool", MagicMock())
+    monkeypatch.setattr(server, "resolve_event_provenance", lambda **_: None)
+    monkeypatch.setattr(server, "_event_envelope", lambda _: None)
+    monkeypatch.setattr(server, "get_display", MagicMock())
+    monkeypatch.setattr(server, "TerminalRunProgress", MagicMock())
+    messages = MagicMock()
+    monkeypatch.setattr(server, "Messages", lambda _: messages)
+    monkeypatch.setattr(
+        server,
+        "content_from_markdown",
+        lambda *_: MagicMock(text="The answer", json={}),
+    )
+    report = MagicMock()
+    monkeypatch.setattr("ouro_agents.ouro_control.call", report)
+    tasks = BackgroundTasks()
+    body = {
+        "event": "new-message",
+        "user_id": "agent",
+        "data": {
+            "id": "request",
+            "conversation_id": "room",
+            "text": "Question",
+            "chat_reservation": {"hold_id": "hold", "amount_cents": 50},
+        },
+    }
+    assert asyncio.run(server.process_event(body, tasks))["pooled"] is False
+    asyncio.run(tasks())
+    messages.create.assert_called_once()
+    assert messages.create.call_args.kwargs["metadata"]["in_reply_to"] == "request"
+    report.assert_called_once_with(
+        agent._get_ouro_client(),
+        "/agents/chat-usage",
+        {"hold_id": "hold", "reply_id": "answer", "cost_usd": 0.3},
+    )

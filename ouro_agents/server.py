@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from contextlib import asynccontextmanager, nullcontext
@@ -304,6 +305,7 @@ class ServerAgentObserver(AgentObserver):
         self.reply_publisher = reply_publisher
         self.active_activity_status: Optional[str] = None
         self.persisted_message_ref = []
+        self.cost_usd: Optional[float] = None
         # Last-step content already persisted as turn_final; on_result_ready
         # must not create a second final message.
         self._turn_final_id: Optional[str] = None
@@ -397,6 +399,15 @@ class ServerAgentObserver(AgentObserver):
             seq=self._seq_for_message(message_id),
         )
 
+    def on_run_cost(self, cost_usd: Optional[float]) -> None:
+        self.cost_usd = cost_usd
+
+    def _reply_metadata(self, final: bool) -> dict:
+        metadata: dict[str, Any] = {"turn_final": final}
+        if final and self.event_run.chat_request_id:
+            metadata["in_reply_to"] = self.event_run.chat_request_id
+        return metadata
+
     def on_intermediate_end(
         self, message_id: str, full_text: str, turn_final: bool = False
     ) -> None:
@@ -439,7 +450,7 @@ class ServerAgentObserver(AgentObserver):
                 type="message",
                 text=content.text,
                 json=content.json,
-                metadata={"turn_final": turn_final},
+                metadata=self._reply_metadata(turn_final),
             )
             if turn_final:
                 self._turn_final_id = message_id
@@ -509,7 +520,7 @@ class ServerAgentObserver(AgentObserver):
                 type="message",
                 text=content.text,
                 json=content.json,
-                metadata={"turn_final": True},
+                metadata=self._reply_metadata(True),
             )
             self._turn_final_id = self.stream_message_id
             self.persisted_message_ref.append(msg)
@@ -864,6 +875,38 @@ def _begin_chat_run(
     return True
 
 
+async def _report_chat_usage(observer: ServerAgentObserver, completed: bool) -> None:
+    """Settle only delivered work. An empty or failed turn returns the hold."""
+    hold_id = observer.event_run.chat_hold_id
+    if not hold_id or not agent_instance:
+        return
+    from .ouro_control import call
+
+    cost = observer.cost_usd
+    body: dict[str, Any] = {"hold_id": hold_id, "cost_usd": 0}
+    if (
+        observer.persisted_message_ref
+        and observer._turn_final_id
+        and completed
+        and isinstance(cost, (float, int))
+        and math.isfinite(cost)
+        and cost > 0
+    ):
+        # Match RunUsage precision so a floating-point sum like 0.1 + 0.2
+        # cannot round up to an extra cent on the ledger.
+        body.update(reply_id=observer._turn_final_id, cost_usd=round(cost, 8))
+    # An acknowledgement may have been lost. Replay the exact same report.
+    for attempt in range(2):
+        try:
+            await asyncio.to_thread(
+                call, agent_instance._get_ouro_client(), "/agents/chat-usage", body
+            )
+            return
+        except Exception:
+            if attempt:
+                logger.warning("Chat usage report failed", exc_info=True)
+
+
 async def _run_event_task(event_run: EventRunContext) -> None:
     if not agent_instance:
         logger.warning("Skipping event run because the agent is not initialized")
@@ -943,6 +986,7 @@ async def _run_event_task(event_run: EventRunContext) -> None:
     observer = CompositeAgentObserver(server_observer, terminal_progress)
 
     flush_pending = True
+    result = None
     try:
         terminal_progress.start()
         with (
@@ -1053,6 +1097,9 @@ async def _run_event_task(event_run: EventRunContext) -> None:
             pending_agent_chat_events.pop(conversation_id, None)
             if flush_pending and conversation_id
             else None
+        )
+        await _report_chat_usage(
+            server_observer, result is not None and not cancellation_token.cancelled
         )
     if pending:
         await _run_event_task(pending)
@@ -1422,6 +1469,12 @@ async def process_event(body: Dict[str, Any], background_tasks: BackgroundTasks)
     if event_run.event_type == "interrupt":
         await _handle_interrupt_event(event_run)
         return {"status": "accepted", "event_type": "interrupt"}
+
+    # A reservation pays for one specific answer. Never merge paid requests
+    # with another prompt or leave them for a later heartbeat.
+    if event_run.chat_hold_id:
+        background_tasks.add_task(_run_event_task, event_run)
+        return {"status": "accepted", "event_type": event_run.event_type, "pooled": False}
 
     # Heartbeat delivery: acknowledge without running; leave notifications
     # unread so the next heartbeat Notification Inbox can triage them.

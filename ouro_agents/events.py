@@ -410,6 +410,9 @@ class EventRunContext:
     notification_ids: tuple[str, ...] = ()
     # User message turn to omit from history (the message this run is answering).
     trigger_turn_id: Optional[str] = None
+    # Only present on a paid new-message webhook. Never put it in the prompt.
+    chat_hold_id: Optional[str] = None
+    chat_request_id: Optional[str] = None
     # The event's primary asset (when one is present in the payload). Always
     # populated from ``data.asset`` if the webhook includes it. Used by
     # cleanup handlers (asset.deleted) and by future asset-scoped routes.
@@ -515,7 +518,16 @@ def build_event_run_context(
         if trigger_turn_id is not None:
             trigger_turn_id = str(trigger_turn_id)
 
+    reservation = data.get("chat_reservation")
+    paid = (
+        event.event_type == "new-message"
+        and isinstance(reservation, dict)
+        and isinstance(reservation.get("hold_id"), str)
+        and isinstance(data.get("id"), str)
+    )
     return EventRunContext(
+        chat_hold_id=reservation["hold_id"] if paid else None,
+        chat_request_id=data["id"] if paid else None,
         event_type=event.event_type,
         task=task,
         mode=mode,

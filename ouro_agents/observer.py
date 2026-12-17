@@ -26,6 +26,10 @@ class AgentObserver:
         """Deprecated: final text is streamed via ``on_intermediate_chunk``."""
         pass
 
+    def on_run_cost(self, cost_usd: Optional[float]) -> None:
+        """Aggregate provider cost for this run, when reported."""
+        pass
+
     def on_result_ready(self, result_text: str) -> None:
         """Called when the agent loop has finished (after the last content step)."""
         pass
@@ -104,6 +108,9 @@ class CompositeAgentObserver(AgentObserver):
 
     def on_stream_chunk(self, chunk: str) -> None:
         self._call("on_stream_chunk", chunk)
+
+    def on_run_cost(self, cost_usd: Optional[float]) -> None:
+        self._call("on_run_cost", cost_usd)
 
     def on_result_ready(self, result_text: str) -> None:
         self._call("on_result_ready", result_text)

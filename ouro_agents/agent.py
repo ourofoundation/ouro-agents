@@ -4383,6 +4383,11 @@ class OuroAgent:
         # Populate the run record's usage now that it's computed for display;
         # the wrapper's finally block snapshots steps and writes the record.
         record.set_usage(usage)
+        if observer is not None and hasattr(observer, "on_run_cost"):
+            try:
+                observer.on_run_cost(usage.cost_usd)
+            except Exception:
+                logger.warning("observer.on_run_cost failed", exc_info=True)
         record.set_subagent_ledger(self._active_subagent_ledger() or None)
         record.set_memory_ledger(memory_ledger)
 
