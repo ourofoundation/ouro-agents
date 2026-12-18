@@ -225,3 +225,13 @@ access and search scope independently on every call.
 
 Run `python -m pytest tests/test_delegated_search.py` for examples with a
 deterministic host, parallel tool calls, worker reuse and cancellation.
+
+## Direct chats and organization workers
+
+Creator, Mentor and Search also answer ordinary private DMs to their configured
+profiles. These stay in Chats. Mentor provides guidance in chat with no agent
+selected and no private document tools. Open Mentor from the controlled
+agent's editor for a document review. Creator's workspace opens on the same
+DM. See the [backend routing guide](../../backend/docs/assistant-routing.md)
+for organization-specific workers and [result workspaces](result-workspaces.md)
+for independent external agents.

@@ -446,6 +446,20 @@ def _build_event_task(
             f"New conversation message from {sender_label} (conversation_id: {conv}).\n\n"
             f"{content}"
         )
+        workspace = data.get("workspace_input")
+        if (
+            not sender_is_agent
+            and isinstance(workspace, dict)
+            and workspace.get("version") == 1
+            and workspace.get("source") in ("tool", "result")
+            and isinstance(workspace.get("selection"), list)
+            and len(workspace["selection"]) <= 12
+        ):
+            evidence = json.dumps(workspace, ensure_ascii=False, separators=(",", ":"))
+            if len(evidence.encode()) <= 131072:
+                task += "\n\n" + format_untrusted_evidence(
+                    "Workspace selection", evidence.replace("<", "\\u003c")
+                )
         if sender_is_agent:
             task += f"\n\n{_AGENT_MESSAGE_ENGAGEMENT_GUIDANCE}"
         asset_hint = attached_asset_task_hint(attached_asset_ids(data))
