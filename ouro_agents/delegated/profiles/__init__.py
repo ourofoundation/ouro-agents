@@ -1,6 +1,6 @@
 """Role limits remain authoritative even if a repository changes its instructions."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from ...modes.profiles import ModeProfile
@@ -17,6 +17,7 @@ class RolePolicy:
     final_nudge: str
     direct: frozenset[str]
     session: frozenset[str]
+    views: dict[str, str] = field(default_factory=dict)
 
 
 POLICIES: dict[Role, RolePolicy] = {
@@ -27,6 +28,7 @@ POLICIES: dict[Role, RolePolicy] = {
         "Reply now, without another draft.",
         frozenset(),
         frozenset({"propose_document", "read_skill"}),
+        views={"propose_document": "document"},
     ),
     "creator": RolePolicy(
         24,
@@ -34,6 +36,7 @@ POLICIES: dict[Role, RolePolicy] = {
         "Reply briefly about what you made or still need. Only claim work confirmed by a successful tool result.",
         SEARCH_TOOLS - {"get_asset"},
         frozenset({"get_asset", "get_action", "write_file", "propose_asset"}),
+        views={"propose_asset": "asset", "write_file": "file"},
     ),
 }
 

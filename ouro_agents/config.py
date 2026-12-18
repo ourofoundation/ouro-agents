@@ -13,6 +13,7 @@ from .modes.profiles import RunMode  # noqa: F401
 
 # Single source of truth for the memory rhythm vocabulary.
 from .memory.naming import Rhythm
+from .workspaces import Workspace
 
 # OpenRouter unified `reasoning` request field (effort vs max_tokens; model-dependent).
 # ``max`` is accepted by Moonshot Kimi K3 (thinking always on; only effort it honors).
@@ -486,6 +487,7 @@ class MemoryConfig(BaseModel):
 class ServerConfig(BaseModel):
     # A delegated repository serves only authenticated, stateless turns.
     delegated_role: Literal["search", "mentor", "creator"] | None = None
+    conversation_workspace: Workspace | None = None
     host: str = "0.0.0.0"
     port: int = 8000
     webhook_path: str = "/events"
@@ -500,6 +502,12 @@ class ServerConfig(BaseModel):
     # Retried webhook deliveries reuse their delivery_id; repeats seen within
     # this window are acknowledged without starting another run.
     webhook_dedupe_ttl_seconds: float = Field(default=24 * 60 * 60, ge=0)
+
+    @model_validator(mode="after")
+    def _check_workspace(self) -> "ServerConfig":
+        if self.conversation_workspace is not None and not self.delegated_role:
+            raise ValueError("A conversation workspace requires a delegated role")
+        return self
 
     @model_validator(mode="after")
     def _blank_webhook_secret_is_unset(self) -> "ServerConfig":

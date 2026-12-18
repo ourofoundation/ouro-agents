@@ -6,6 +6,9 @@ workspace on disk, talks to Ouro through MCP, maintains its own memory,
 and runs in several modes — interactive chat, one-shot tasks, scheduled
 heartbeats, and a multi-cycle planning loop tied to Ouro quests.
 
+[Result workspaces](docs/result-workspaces.md) let an agent present a tool
+result as native charts, metrics, tables and follow-up actions in chat.
+
 ## Highlights
 
 - **Multiple run modes** — chat, autonomous, heartbeat, plan, review.

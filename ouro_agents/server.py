@@ -32,6 +32,7 @@ from .provider_errors import (
     RATE_LIMIT_FAIL_MESSAGE,
     provider_fail_reply,
 )
+from .result_workspace import ResultWorkspace, load_result_workspaces
 from .security.policy import (
     ActorRole,
     EventSurface,
@@ -162,6 +163,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     if config.agent.sandbox.mode == "docker":
         make_process_undumpable()
+    app.state.workspace_templates = load_result_workspaces(config.agent.workspace)
     agent_instance = OuroAgent(config)
     agent_instance.connect_mcp()
     event_pool = EventPool(config.event_pooling, _run_event_task)
@@ -296,7 +298,9 @@ class ServerAgentObserver(AgentObserver):
         stream_message_id: str,
         turn_id: str,
         reply_publisher: Optional[OuroReplyPublisher],
+        workspace_templates: tuple[ResultWorkspace, ...] | list[ResultWorkspace] = (),
     ):
+        self.workspace_templates = workspace_templates
         self.event_run = event_run
         self.stream_message_id = stream_message_id
         self.turn_id = turn_id
@@ -574,10 +578,18 @@ class ServerAgentObserver(AgentObserver):
                     turn_id=self.turn_id,
                     seq=tool_seq,
                 )
+            extra = {}
+            if is_chat:
+                for template in self.workspace_templates:
+                    snapshot = template.bind(payload["name"], payload["result"])
+                    if snapshot:
+                        extra = {"metadata": {"result_workspace": snapshot}}
+                        break
             try:
                 Messages(ouro).create(
                     self.event_run.conversation_id,
                     id=tool_call_id,
+                    **extra,
                     turn_id=self.turn_id,
                     seq=tool_seq,
                     type="tool_call",
@@ -975,7 +987,11 @@ async def _run_event_task(event_run: EventRunContext) -> None:
     stream_message_id = uuid7_str()
     turn_id = uuid7_str()
     server_observer = ServerAgentObserver(
-        event_run, stream_message_id, turn_id, reply_publisher
+        event_run,
+        stream_message_id,
+        turn_id,
+        reply_publisher,
+        workspace_templates=getattr(app.state, "workspace_templates", ()),
     )
     server_observer.mark_ttft_origin()
     terminal_progress = TerminalRunProgress(
@@ -1552,7 +1568,7 @@ def start_server(config_path: str = "agent.json"):
 
         soul = (config.agent.workspace / "SOUL.md").read_text(encoding="utf-8").strip()
         uvicorn.run(
-            create_app(role, soul),
+            create_app(role, soul, config.server.conversation_workspace),
             host=config.server.host,
             port=config.server.port,
             access_log=False,

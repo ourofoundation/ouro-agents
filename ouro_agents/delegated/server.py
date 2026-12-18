@@ -18,6 +18,7 @@ from pydantic import Field, ValidationError
 
 from ..cancellation import RunCancellationToken, RunCancelled
 from ..mcp_client import streamable_http_transport
+from ..workspaces import Workspace
 from . import Completion, SearchContext, ToolCall, TurnFailed
 from .profiles import POLICIES, Role
 from .runner import run_role
@@ -48,10 +49,15 @@ def _endpoint(name: str) -> str:
 
 class _DirectHost:
     def __init__(
-        self, run: DelegatedRun, http: httpx.AsyncClient, session: ClientSession | None
+        self,
+        run: DelegatedRun,
+        http: httpx.AsyncClient,
+        session: ClientSession | None,
+        workspace: Workspace | None = None,
     ):
         self.loop = asyncio.get_running_loop()
         self.run = run
+        self.workspace = workspace
         self.http = http
         self.session = session
         self.pending: list[ToolCall] = []
@@ -75,7 +81,11 @@ class _DirectHost:
         body = {"model": self.run.model, "messages": request.messages}
         if request.tools:
             body["tools"] = [
-                {"type": "function", "function": tool.model_dump()}
+                {
+                    "type": "function",
+                    "function": tool.model_dump(),
+                    **(self.workspace.for_tool(tool.name) if self.workspace else {}),
+                }
                 for tool in self.run.context.tools
                 if tool.name in request.tools
             ]
@@ -146,7 +156,12 @@ class _DirectHost:
         pass
 
 
-async def _execute(run: DelegatedRun, token: RunCancellationToken, soul: str | None):
+async def _execute(
+    run: DelegatedRun,
+    token: RunCancellationToken,
+    soul: str | None,
+    workspace: Workspace | None,
+):
     async with AsyncExitStack() as stack:
         http = await stack.enter_async_context(
             httpx.AsyncClient(
@@ -166,7 +181,7 @@ async def _execute(run: DelegatedRun, token: RunCancellationToken, soul: str | N
             )
             session = await stack.enter_async_context(ClientSession(read, write))
             await session.initialize()
-        host = _DirectHost(run, http, session)
+        host = _DirectHost(run, http, session, workspace)
 
         def worker():
             try:
@@ -203,7 +218,7 @@ async def delegated_run(request: Request):
         raise HTTPException(503, "Busy") from None
     token = RunCancellationToken()
     task = asyncio.create_task(
-        asyncio.wait_for(_execute(run, token, state.soul), timeout=180)
+        asyncio.wait_for(_execute(run, token, state.soul, state.workspace), timeout=180)
     )
     try:
         while not task.done():
@@ -221,12 +236,20 @@ async def delegated_run(request: Request):
         state.slots.release()
 
 
-def create_app(role: Role, soul: str | None = None) -> FastAPI:
+def create_app(
+    role: Role, soul: str | None = None, workspace: Workspace | None = None
+) -> FastAPI:
     if role not in POLICIES or (role != "search" and not soul):
         raise ValueError("Invalid role or missing SOUL.md")
+    if workspace and any(
+        POLICIES[role].views.get(name) != view.component
+        for name, view in workspace.tools.items()
+    ):
+        raise ValueError("Unsupported workspace view for this role and tool")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.role = role
     app.state.soul = soul
+    app.state.workspace = workspace
     app.state.slots = asyncio.Semaphore(4)
     app.include_router(router)
 

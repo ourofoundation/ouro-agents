@@ -45,6 +45,55 @@ Mentor and Creator append authorized session context to their SOUL. The
 current Creator workspace goes in a separate user message. Restarting a
 worker does not delete conversations, which belong to the backend.
 
+## Conversation workspaces
+
+A delegated agent can choose the native view that opens when a host tool
+succeeds. Set `server.conversation_workspace` in the agent's `agent.json`.
+The same configuration is available from Python when creating the server.
+
+```python
+from ouro_agents import AssetDraft, FileDraft, Workspace
+from ouro_agents.delegated.server import create_app
+
+workspace = Workspace(tools={
+    "propose_asset": AssetDraft(),
+    "write_file": FileDraft(view="edit"),
+})
+app = create_app("creator", soul, workspace=workspace)
+```
+
+`workspace.model_dump(mode="json")` produces the value for
+`server.conversation_workspace`. The checked-in Creator configuration opens
+both views in preview mode. Mentor uses this configuration.
+
+```json
+{
+  "version": 1,
+  "tools": {
+    "propose_document": { "component": "document", "view": "preview" }
+  }
+}
+```
+
+| Role and tool | Python view | Opening modes | User action |
+| --- | --- | --- | --- |
+| Creator `propose_asset` | `AssetDraft` | `preview`, `edit` | Review a post or quest before publishing |
+| Creator `write_file` | `FileDraft` | `preview`, `edit` | Edit, download, or save a private file |
+| Mentor `propose_document` | `DocumentDraft` | `preview`, `compact` | Put a version in the agent editor, then review and save |
+
+The worker sends the view alongside the requested tool definition. The
+gateway checks the component against the session's allowed tools and sends
+only host-owned definitions to the model. On success it sends the view with
+the tool result and records it in `json.workspace` on the same conversation
+message. The message ID identifies the revision. Partial streams are previews
+only. Old conversations and workers without view settings use the built-in
+defaults. Changing a setting affects future revisions.
+
+Version 1 supports the registered delegated tools above. A new native component
+requires a host registration, a validated data shape and a client renderer.
+Workspace settings cannot grant tools, execute callbacks, or bypass the
+user's review. `agent.workspace` still names the directory on disk.
+
 ## Access and request flow
 
 Use independent random secrets per service pair. Substitute SEARCH, MENTOR

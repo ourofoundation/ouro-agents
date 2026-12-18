@@ -61,7 +61,7 @@ def test_disconnect_cancels_worker_and_releases_slot(monkeypatch):
         started = asyncio.Event()
         stopped = asyncio.Event()
 
-        async def execute(run, token, soul):
+        async def execute(run, token, soul, workspace):
             started.set()
             try:
                 await asyncio.Event().wait()

@@ -146,3 +146,84 @@ def test_delegate_tool_call_is_not_persisted_or_streamed(monkeypatch):
     publisher.emit_tool_start.assert_not_called()
     publisher.emit_tool_result.assert_not_called()
     create.assert_not_called()
+
+
+def test_conversation_workspace_is_bound_to_its_own_receipt(monkeypatch, tmp_path):
+    import json
+
+    from ouro_agents import Actions, Ask, Column, ResultWorkspace, Table
+    from ouro_agents.result_workspace import load_result_workspaces
+
+    spec = ResultWorkspace(
+        title="Run review",
+        tools=["read_run"],
+        match={"/status": "success"},
+        rows="/results",
+        fields={"trial": "/id", "value": "/values/0"},
+        blocks=[
+            Table(
+                label="Trials",
+                columns=[Column(field="trial", label="ID")],
+                selectable=True,
+            ),
+            Actions(
+                items=[
+                    Ask(label="Explain", prompt="Explain this trial", min_selected=1)
+                ]
+            ),
+        ],
+    )
+    directory = tmp_path / "workspaces"
+    directory.mkdir()
+    (directory / "invalid.json").write_text("{}")
+    (directory / "large.json").write_text(" " * 65537)
+    (directory / "review.json").write_text(spec.model_dump_json())
+    (directory / "link.json").symlink_to(directory / "review.json")
+    observer, publisher = _observer()
+    observer.workspace_templates = load_result_workspaces(tmp_path)
+    assert observer.workspace_templates == [spec]
+    create = MagicMock()
+    monkeypatch.setattr(
+        "ouro_agents.server.Messages", lambda _: MagicMock(create=create)
+    )
+    result = json.dumps(
+        {
+            "status": "success",
+            "results": [{"id": "A", "values": [0], "other": "private"}],
+        }
+    )
+    step = SimpleNamespace(
+        is_final_answer=False,
+        error=None,
+        observations="parallel",
+        tool_calls=[{"name": "read_run", "id": i, "arguments": {}} for i in ("a", "b")],
+        ouro_tool_results={"a": result, "b": "Error: failed"},
+    )
+    observer.on_step_persist(step)
+    first, second = [call.kwargs for call in create.call_args_list]
+    snapshot = first["metadata"]["result_workspace"]
+    assert first["type"] == "tool_call"
+    assert first["json"]["result"] == result
+    assert snapshot["rows"] == [{"trial": "A", "value": 0}]
+    assert "private" not in json.dumps(snapshot)
+    assert "metadata" not in second
+    assert publisher.emit_tool_result.call_count == 2
+    assert spec.bind("read_run", result[:-1]) is None
+    assert (
+        spec.bind(
+            "read_run",
+            {"status": "success", "results": [{"id": "X", "values": [1]}] * 1025},
+        )
+        is None
+    )
+
+
+def test_unreadable_workspace_directory_does_not_block_startup(monkeypatch, tmp_path):
+    from ouro_agents.result_workspace import load_result_workspaces
+
+    (tmp_path / "workspaces").mkdir()
+    monkeypatch.setattr(
+        "ouro_agents.result_workspace.os.listdir",
+        MagicMock(side_effect=PermissionError),
+    )
+    assert load_result_workspaces(tmp_path) == []
