@@ -1547,6 +1547,17 @@ def dev_reload_settings(config: OuroAgentsConfig) -> tuple[list[str], list[str]]
 def start_server(config_path: str = "agent.json"):
     os.environ["CONFIG_FILE"] = config_path
     config = OuroAgentsConfig.load_from_file(config_path)
+    if role := config.server.delegated_role:
+        from .delegated.server import create_app
+
+        soul = (config.agent.workspace / "SOUL.md").read_text(encoding="utf-8").strip()
+        uvicorn.run(
+            create_app(role, soul),
+            host=config.server.host,
+            port=config.server.port,
+            access_log=False,
+        )
+        return
     reload = os.getenv("PYTHON_ENV") != "production"
     reload_dirs = None
     reload_excludes = None

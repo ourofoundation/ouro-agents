@@ -18,6 +18,7 @@ for the mental model.
 ### Concepts
 - [Concepts overview](./concepts.md) — agent, modes, subagents, memory, planning at a glance.
 - [Run modes](./run-modes.md) — chat, autonomous, heartbeat, plan, review.
+- [Delegated Search, Mentor and Creator](./delegated-assistants.md) — a single private turn with host-provided model and tool access.
 - [Subagents](./subagents.md) — built-in profiles, custom profiles, the `delegate` tool.
 - [Memory model](./memory.md) — vector memory, doc store, working memory, reflection.
 - [Skills](./skills.md) — composable markdown knowledge fragments loaded into prompts.

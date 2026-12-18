@@ -484,6 +484,8 @@ class MemoryConfig(BaseModel):
 
 
 class ServerConfig(BaseModel):
+    # A delegated repository serves only authenticated, stateless turns.
+    delegated_role: Literal["search", "mentor", "creator"] | None = None
     host: str = "0.0.0.0"
     port: int = 8000
     webhook_path: str = "/events"
