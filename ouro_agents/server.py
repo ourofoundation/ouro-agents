@@ -1568,7 +1568,12 @@ def start_server(config_path: str = "agent.json"):
 
         soul = (config.agent.workspace / "SOUL.md").read_text(encoding="utf-8").strip()
         uvicorn.run(
-            create_app(role, soul, config.server.conversation_workspace),
+            create_app(
+                role,
+                soul,
+                workspace=config.server.conversation_workspace,
+                chat_intro=config.server.chat_intro,
+            ),
             host=config.server.host,
             port=config.server.port,
             access_log=False,

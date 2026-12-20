@@ -1,7 +1,7 @@
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 from pydantic_settings import BaseSettings
@@ -484,7 +484,19 @@ class MemoryConfig(BaseModel):
     coordination_teams: List[str] = Field(default_factory=lambda: ["agents"])
 
 
+class ChatIntro(BaseModel):
+    """Public plain text for the empty chat, never instructions for the model."""
+
+    model_config = {"extra": "forbid", "str_strip_whitespace": True}
+    title: str = Field(min_length=1, max_length=80)
+    description: str = Field(min_length=1, max_length=240)
+    starters: list[Annotated[str, Field(min_length=1, max_length=120)]] = Field(
+        default_factory=list, max_length=4
+    )
+
+
 class ServerConfig(BaseModel):
+    chat_intro: ChatIntro | None = None
     # A delegated repository serves only authenticated, stateless turns.
     delegated_role: Literal["search", "mentor", "creator"] | None = None
     conversation_workspace: Workspace | None = None

@@ -45,6 +45,26 @@ Mentor and Creator append authorized session context to their SOUL. The
 current Creator workspace goes in a separate user message. Restarting a
 worker does not delete conversations, which belong to the backend.
 
+## Home chat introductions
+
+Home uses the selected role’s preferred worker for each organization. Set
+`server.chat_intro` in that worker’s `agent.json` and restart the worker.
+The title (80 characters) and description (240) are required together. Add up
+to four optional starter messages (120 characters each). For example,
+
+```json
+{
+  "title": "What would you like to make?",
+  "description": "Bring an idea or a dataset and draft something you can edit.",
+  "starters": ["Turn my results into a post"]
+}
+```
+
+These strings are public plain text. The worker’s `GET /chat-intro` exposes
+only the role and introduction. The backend caches it per worker for a minute.
+Home falls back to the role’s directory entry if the introduction is missing.
+Picking a starter fills the composer for editing before sending.
+
 ## Conversation workspaces
 
 A delegated agent can choose the native view that opens when a host tool

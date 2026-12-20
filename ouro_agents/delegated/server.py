@@ -17,6 +17,7 @@ from mcp.types import TextContent
 from pydantic import Field, ValidationError
 
 from ..cancellation import RunCancellationToken, RunCancelled
+from ..config import ChatIntro
 from ..mcp_client import streamable_http_transport
 from ..workspaces import Workspace
 from . import Completion, SearchContext, ToolCall, TurnFailed
@@ -237,7 +238,10 @@ async def delegated_run(request: Request):
 
 
 def create_app(
-    role: Role, soul: str | None = None, workspace: Workspace | None = None
+    role: Role,
+    soul: str | None = None,
+    workspace: Workspace | None = None,
+    chat_intro: ChatIntro | None = None,
 ) -> FastAPI:
     if role not in POLICIES or (role != "search" and not soul):
         raise ValueError("Invalid role or missing SOUL.md")
@@ -252,6 +256,10 @@ def create_app(
     app.state.workspace = workspace
     app.state.slots = asyncio.Semaphore(4)
     app.include_router(router)
+
+    @app.get("/chat-intro")
+    async def introduction():
+        return {"role": role, "chat_intro": chat_intro}
 
     @app.get("/health")
     async def health():

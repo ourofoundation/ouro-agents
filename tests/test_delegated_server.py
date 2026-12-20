@@ -92,3 +92,29 @@ def test_disconnect_cancels_worker_and_releases_slot(monkeypatch):
         assert not app.state.slots.locked()
 
     asyncio.run(check())
+
+
+def test_public_intro_is_optional_and_separate_from_instructions():
+    from pydantic import ValidationError
+
+    from ouro_agents.config import ServerConfig
+
+    intro = {"title": "Explore", "description": "Find data", "starters": ["Find iron"]}
+    config = ServerConfig(delegated_role="search", chat_intro=intro)
+
+    async def check():
+        for value in (None, config.chat_intro):
+            app = server.create_app("search", "private instructions", chat_intro=value)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.get("/chat-intro")
+                assert response.json() == {
+                    "role": "search",
+                    "chat_intro": intro if value else None,
+                }
+
+    asyncio.run(check())
+    for change in ({"title": " "}, {"starters": ["a"] * 5}, {"secret": "private"}):
+        with pytest.raises(ValidationError):
+            ServerConfig(chat_intro={**intro, **change})
