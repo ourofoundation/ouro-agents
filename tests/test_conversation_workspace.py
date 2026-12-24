@@ -15,6 +15,7 @@ from ouro_agents.delegated import ModelRequest, server
     "role,name,view",
     [
         ("creator", "propose_asset", AssetDraft()),
+        ("creator", "update_quest_item", AssetDraft()),
         ("creator", "write_file", FileDraft(view="edit")),
         ("mentor", "propose_document", DocumentDraft(view="compact")),
     ],

@@ -76,8 +76,8 @@ from ouro_agents import AssetDraft, FileDraft, Workspace
 from ouro_agents.delegated.server import create_app
 
 workspace = Workspace(tools={
-    "propose_asset": AssetDraft(),
-    "write_file": FileDraft(view="edit"),
+    "create_quest": AssetDraft(),
+    "create_file": FileDraft(view="edit"),
 })
 app = create_app("creator", soul, workspace=workspace)
 ```
@@ -97,8 +97,8 @@ both views in preview mode. Mentor uses this configuration.
 
 | Role and tool | Python view | Opening modes | User action |
 | --- | --- | --- | --- |
-| Creator `propose_asset` | `AssetDraft` | `preview`, `edit` | Review a post or quest before publishing |
-| Creator `write_file` | `FileDraft` | `preview`, `edit` | Edit, download, or save a private file |
+| Creator `create_post`, `create_quest` and their update and item tools | `AssetDraft` | `preview`, `edit` | Review a post or quest before publishing |
+| Creator `create_file`, `update_file` | `FileDraft` | `preview`, `edit` | Edit, download, or save a private file |
 | Mentor `propose_document` | `DocumentDraft` | `preview`, `compact` | Put a version in the agent editor, then review and save |
 
 The worker sends the view alongside the requested tool definition. The
@@ -113,6 +113,22 @@ Version 1 supports the registered delegated tools above. A new native component
 requires a host registration, a validated data shape and a client renderer.
 Workspace settings cannot grant tools, execute callbacks, or bypass the
 user's review. `agent.workspace` still names the directory on disk.
+
+## Creator's draft tools
+
+Creator drafts with ouro-mcp's own tools and parameter names: `create_post`,
+`update_post`, `create_quest`, `update_quest`, `create_quest_items`,
+`update_quest_item`, `delete_quest_item`, `create_file` and `update_file`. They
+are session tools, so the backend intercepts every call and nothing is created
+on Ouro. It leaves out what the author decides when publishing, such as
+visibility, price and rewards. `edits` (part of a text), `independent` and
+`save_to_ouro` are the only additions, and the delegated integration test fails
+if any other name or parameter differs from ouro-mcp.
+
+The backend applies a call to the draft open in the workspace, including the
+author's unsent edits, and records the full revision it makes under
+`propose_asset` or `write_file`. Those are storage names. The model never sees
+them. An update needs no new read of the selected source.
 
 ## Access and request flow
 
@@ -142,7 +158,7 @@ request and marks them `reported_by_agent: true`. An interrupted batch can
 lack these rows. Never treat such observations as evidence of a write.
 
 All roles use the same backend stream for live drafts. Creator can
-preview `write_file` and `propose_asset` once its source read requirement is
+preview new posts, quests and files once its source read requirement is
 met. Mentor can preview `propose_document`. The conversation receives
 transient `assistant-draft` events keyed by turn and model round. An offset
 of zero replaces the preview. Otherwise append only at the expected UTF-16
@@ -189,10 +205,10 @@ fixed two-post catalog and in-memory storage keep user data off the wire.
 LIVE_ASSISTANT_BENCHMARK=1 node_modules/.bin/vitest run tests/integration/assistant-benchmark.test.ts
 ```
 
-Each of the thirteen tasks runs twice. To run a subset, select names from
-`BENCH_TASKS=verify,compare,skill,review,csv,post,html,soul,vague-quest,vague-post,vague-tool,named-quest,answered-quest`.
+Each of the sixteen tasks runs twice. To run a subset, select names from
+`BENCH_TASKS=verify,compare,skill,review,csv,post,html,soul,vague-quest,vague-post,vague-tool,named-quest,answered-quest,edit-item,edit-add,edit-html`.
 The `vague-` tasks fail if Creator calls a tool instead of asking what the
-author means. The benchmark stops starting
+author means. The `edit-` tasks fail if anything but the requested change differs. The benchmark stops starting
 new requests once reported usage reaches $1.50 per invocation or a call
 lacks cost data. An in-flight completion can exceed that threshold.
 

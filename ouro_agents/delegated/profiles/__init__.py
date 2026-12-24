@@ -20,6 +20,23 @@ class RolePolicy:
     views: dict[str, str] = field(default_factory=dict)
 
 
+# ouro-mcp's create and update tools, which the host turns into drafts. They are
+# session tools, so none of these calls ever reaches MCP.
+CREATOR_VIEWS = {
+    "create_post": "asset",
+    "update_post": "asset",
+    "create_quest": "asset",
+    "update_quest": "asset",
+    "create_quest_items": "asset",
+    "update_quest_item": "asset",
+    "delete_quest_item": "asset",
+    "create_file": "file",
+    "update_file": "file",
+    # Older hosts and agent.json files
+    "propose_asset": "asset",
+    "write_file": "file",
+}
+
 POLICIES: dict[Role, RolePolicy] = {
     "search": RolePolicy(20, 8, FINAL_NUDGE, SEARCH_TOOLS, frozenset()),
     "mentor": RolePolicy(
@@ -35,8 +52,8 @@ POLICIES: dict[Role, RolePolicy] = {
         9,
         "Reply briefly about what you made or still need. Only claim work confirmed by a successful tool result.",
         SEARCH_TOOLS - {"get_asset"},
-        frozenset({"get_asset", "get_action", "write_file", "propose_asset"}),
-        views={"propose_asset": "asset", "write_file": "file"},
+        frozenset({"get_asset", "get_action", *CREATOR_VIEWS}),
+        views=CREATOR_VIEWS,
     ),
 }
 
