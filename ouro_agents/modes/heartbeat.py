@@ -7,7 +7,9 @@ The heartbeat is the agent's autonomous tick. Each tick:
 2. Runs planning bookkeeping: auto-approves draft plan quests whose review
    window elapsed, and — when the inbox has drained and the planning cadence
    is due — publishes a new draft plan quest.
-3. Works the top of the inbox, or falls back to the general playbook.
+3. Works the top of the inbox, or falls back to the general playbook. The
+   fallback is skipped when nothing changed since it last chose to do nothing
+   (see ``change_gate``).
 
 A plan is just a quest; there is no separate plan-execution path.
 """
@@ -27,8 +29,14 @@ from ouro.models import Quest
 from ..config import HeartbeatConfig
 from ..constants import parse_interval_seconds, parse_json_from_llm
 from ..ouro_control import managed_text
-from ..memory.focus import FOCUS_MEMORY_QUERIES, build_focus_memory_context
+from ..memory.focus import (
+    FOCUS_MEMORY_QUERIES,
+    build_focus_memory_context,
+    memory_steers_focus,
+)
 from ..tool_preloads import HEARTBEAT_INBOX, HEARTBEAT_NOTIFICATIONS, merge_preloads
+from ..tools.workspace_paths import protected_data
+from .change_gate import clear_pass, fingerprint, reason_to_run, record_pass
 from .framing import heartbeat_framing_for_kind
 
 if TYPE_CHECKING:
@@ -483,6 +491,8 @@ def _team_direction_score(agent: "OuroAgent", team_id: str) -> tuple[float, floa
             text = (getattr(match, "text", "") or "").strip()
             if not text:
                 continue
+            if not memory_steers_focus(match):
+                continue
             strength = float(getattr(match, "strength", 0.8) or 0.8)
             signal_time = _parse_signal_time(getattr(match, "created_at", ""))
             score = base + min(10.0, max(0.0, strength * 10.0))
@@ -920,6 +930,36 @@ def count_owned_open_backlog(agent: "OuroAgent", *, quest_limit: int = 25) -> in
     return total
 
 
+def asset_limit_blocks(agent: "OuroAgent") -> str | None:
+    """Reason a plan can't be published because the account's assets are full.
+
+    A plan is a quest and quests count as assets. The usage is refreshed at the
+    start of every heartbeat, so planning resumes by itself once there is room.
+    The controllers hear about it once each time the limit is reached.
+    """
+    used, limit = getattr(agent, "_asset_usage", None) or (None, None)
+    if used is None:
+        return None  # usage unknown: leave it to the platform
+    notice = protected_data(agent.config.agent.workspace) / "asset_limit_notice"
+    if limit is None or used < limit:
+        notice.unlink(missing_ok=True)
+        return None
+    reason = f"asset limit reached ({used}/{limit})"
+    if not notice.exists():
+        try:
+            agent._controller_questions.notify(
+                f"I've paused planning: this account's asset limit is reached "
+                f"({used}/{limit}), so I can't publish a plan or any other asset. "
+                "Planning resumes by itself once assets are removed or the limit "
+                "is raised. I won't send this again while the limit holds."
+            )
+            notice.parent.mkdir(parents=True, exist_ok=True)
+            notice.write_text(reason)
+        except Exception:
+            logger.warning("Could not tell controllers planning is paused", exc_info=True)
+    return reason
+
+
 def planning_budget_blocks(
     agent: "OuroAgent",
     team_ids: list[str],
@@ -1136,7 +1176,7 @@ def start_scheduler(agent, config: HeartbeatConfig):
 
             server_module.last_heartbeat = datetime.now(timezone.utc)
 
-            await agent.heartbeat()
+            await agent.heartbeat(scheduled=True)
             if job and hasattr(job, "next_run_time") and job.next_run_time:
                 logger.info(
                     "Next heartbeat scheduled for: %s",
@@ -1179,6 +1219,9 @@ class HeartbeatTaskContext:
     include_plans_index: bool = True
     preload_tools: list[str] = field(default_factory=list)
     inbox: list[dict[str, Any]] = field(default_factory=list)
+    notification_ids: list[str] = field(default_factory=list)
+    # Digest of the standing inputs, for the change gate.
+    inputs: str = ""
 
 
 def resolve_heartbeat_model(agent: "OuroAgent"):
@@ -1255,28 +1298,31 @@ def _append_notification_inbox(
     agent: "OuroAgent",
     playbook: str | None,
     preload_tools: list[str],
-) -> tuple[str | None, list[str]]:
+) -> tuple[str | None, list[str], list[str]]:
     """Append the Notification Inbox section and extend preload tools.
+
+    Also returns the ids of the notifications shown.
 
     Failures are swallowed so a broken notifications API never aborts the tick.
     An inbox-only playbook is valid when there is no other work.
     """
+    notification_ids: list[str] = []
     try:
         from ..notification_inbox import build_notification_inbox
 
         get_client = getattr(agent, "_get_ouro_client", None)
         if not callable(get_client):
-            return playbook, preload_tools
+            return playbook, preload_tools, []
         ouro = get_client()
         if ouro is None:
-            return playbook, preload_tools
+            return playbook, preload_tools, []
 
         inbox_cfg = agent.config.event_delivery.notification_inbox
         notif_inbox = build_notification_inbox(
             ouro, inbox_cfg, own_user_id=getattr(agent, "own_user_id", None)
         )
         if not notif_inbox.section:
-            return playbook, preload_tools
+            return playbook, preload_tools, []
 
         if playbook:
             playbook = f"{playbook}\n\n{notif_inbox.section}"
@@ -1284,10 +1330,11 @@ def _append_notification_inbox(
             playbook = notif_inbox.section
 
         preload_tools = merge_preloads(preload_tools, HEARTBEAT_NOTIFICATIONS)
+        notification_ids = list(notif_inbox.notification_ids)
     except Exception:
         logger.warning("Failed to attach notification inbox to heartbeat", exc_info=True)
 
-    return playbook, preload_tools
+    return playbook, preload_tools, notification_ids
 
 
 def _build_curiosity_playbook(playbook: str, inbox: list[dict[str, Any]]) -> str:
@@ -1383,7 +1430,7 @@ def build_heartbeat_task_context(
 
     if not playbook:
         # Notification inbox alone can justify a tick when there is no other work.
-        playbook, preload_tools = _append_notification_inbox(
+        playbook, preload_tools, notification_ids = _append_notification_inbox(
             agent, playbook, preload_tools
         )
         if playbook:
@@ -1398,8 +1445,10 @@ def build_heartbeat_task_context(
             include_plans_index=tick_kind == TickKind.OPEN_ENDED,
             preload_tools=preload_tools,
             inbox=items,
+            notification_ids=notification_ids,
         )
 
+    policy_text = playbook
     from ..memory.dream import dream_health_note
 
     health_note = dream_health_note(agent.config.agent.workspace)
@@ -1434,6 +1483,17 @@ def build_heartbeat_task_context(
             "take an action they forbid."
         )
 
+    inputs = fingerprint(
+        policy_text,
+        standing,
+        _append_shared_context_snapshot(
+            agent, "", tick_kind=tick_kind, team_id=team_id
+        ),
+        heartbeat_servers(agent),
+        agent._model_id_for_role("heartbeat")
+        if hasattr(agent, "_model_id_for_role")
+        else "",
+    )
     playbook = _append_shared_context_snapshot(
         agent, playbook, tick_kind=tick_kind, team_id=team_id
     )
@@ -1445,7 +1505,7 @@ def build_heartbeat_task_context(
     if recent_digest:
         playbook = f"{playbook}\n\n{recent_digest}"
 
-    playbook, preload_tools = _append_notification_inbox(
+    playbook, preload_tools, notification_ids = _append_notification_inbox(
         agent, playbook, preload_tools
     )
 
@@ -1464,6 +1524,8 @@ def build_heartbeat_task_context(
         include_plans_index=tick_kind == TickKind.OPEN_ENDED,
         preload_tools=preload_tools,
         inbox=items,
+        notification_ids=notification_ids,
+        inputs=inputs,
     )
 
 
@@ -1527,23 +1589,29 @@ def parse_heartbeat_tick_summary(result: str | None) -> dict[str, Any]:
     }
 
 
-async def run_heartbeat(agent: OuroAgent) -> Optional[str]:
+async def run_heartbeat(
+    agent: OuroAgent, *, scheduled: bool = False
+) -> Optional[str]:
     """Run a full heartbeat cycle, grouping its sub-runs under one tick id.
 
     A single tick may fire several agent runs (planning, review, action). A
     shared ``tick_id`` stamped on each lets the run log group them together.
+    A scheduled one may be skipped when nothing changed; one started by hand
+    always runs.
     """
     from ..uuid_v7 import uuid7_str
 
     previous_tick_id = getattr(agent, "_current_tick_id", None)
     agent._current_tick_id = uuid7_str()
     try:
-        return await _run_heartbeat_impl(agent)
+        return await _run_heartbeat_impl(agent, scheduled=scheduled)
     finally:
         agent._current_tick_id = previous_tick_id
 
 
-async def _run_heartbeat_impl(agent: OuroAgent) -> Optional[str]:
+async def _run_heartbeat_impl(
+    agent: OuroAgent, *, scheduled: bool = False
+) -> Optional[str]:
     """Run a full heartbeat cycle: inbox, planning bookkeeping, and one run."""
     from .planning import (
         auto_approve_due_drafts,
@@ -1575,7 +1643,9 @@ async def _run_heartbeat_impl(agent: OuroAgent) -> Optional[str]:
 
         if not inbox:
             workspace = agent.config.agent.workspace
-            block_reason = planning_budget_blocks(agent, team_ids)
+            block_reason = asset_limit_blocks(agent) or planning_budget_blocks(
+                agent, team_ids
+            )
             if block_reason:
                 logger.info("Skipping planning: %s", block_reason)
             else:
@@ -1614,6 +1684,22 @@ async def _run_heartbeat_impl(agent: OuroAgent) -> Optional[str]:
         )
         return None
 
+    started_at = datetime.now(timezone.utc)
+    open_ended = ctx.tick_kind == TickKind.OPEN_ENDED and not ctx.inbox
+    if open_ended and scheduled:
+        reason = reason_to_run(
+            agent,
+            inputs=ctx.inputs,
+            notification_ids=ctx.notification_ids,
+            team_ids=team_ids,
+            now=started_at,
+        )
+        if reason is None:
+            logger.info("Skipping heartbeat: nothing changed since the last pass")
+            return None
+        logger.info("Heartbeat has a reason to run: %s", reason)
+    clear_pass(agent)
+
     logger.info(
         "Running heartbeat: kind=%s source=%s team=%s",
         ctx.tick_kind.value,
@@ -1636,6 +1722,13 @@ async def _run_heartbeat_impl(agent: OuroAgent) -> Optional[str]:
 
     summary = parse_heartbeat_tick_summary(result)
     if summary["is_pass"]:
+        if open_ended:
+            record_pass(
+                agent,
+                started_at=started_at,
+                inputs=ctx.inputs,
+                notification_ids=ctx.notification_ids,
+            )
         logger.info("Heartbeat completed: no action taken")
         return None
     if summary["action"] != "unknown":

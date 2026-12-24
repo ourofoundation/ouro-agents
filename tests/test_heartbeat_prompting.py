@@ -1110,7 +1110,7 @@ def test_agent_heartbeat_resets_stale_usage_before_run():
     agent.memory = _Memory()
     observed = {}
 
-    async def _fake_run_heartbeat(running_agent):
+    async def _fake_run_heartbeat(running_agent, *, scheduled=False):
         observed["input_tokens"] = running_agent._usage_tracker.total_input_tokens
         observed["subagent_ledger"] = list(running_agent._subagent_ledger)
         observed["memory_reset_calls"] = running_agent.memory.reset_calls

@@ -725,3 +725,10 @@ def test_quoted_id_still_wins_over_the_latest_decision(tmp_path, monkeypatch):
     resolution = _reply(manager, "Decision aaaaaaaa: go")
 
     assert resolution.question["question_id"] == "aaaaaaaa-1"
+
+
+def test_notify_messages_each_controller(tmp_path):
+    manager, _store, sent = _manager(tmp_path)
+    manager._ensure_conversation = lambda controller_id, own_id: f"c-{controller_id}"
+    manager.notify("Planning is paused.")
+    assert sent == [("c-controller-1", "Planning is paused.")]

@@ -13,6 +13,10 @@ _AMBIENT_SOURCE_HINTS = (
     "notification",
 )
 
+# Quest engagement statistics that dreams once stored as direction. They are
+# evidence, and planning gets live figures from ``modes/outcomes.py``.
+_OUTCOME_SOURCE_HINTS = ("outcome_lessons",)
+
 _DIRECTIVE_SOURCE_HINTS = (
     "human",
     "plan-feedback",
@@ -131,7 +135,12 @@ def is_focus_directive(memory: Any) -> bool:
     basis = _text_attr(memory, "basis", "inferred")
     strength = _as_float(getattr(memory, "strength", 0.5), 0.5)
 
-    if subject_type == "asset" or _source_has(source, _AMBIENT_SOURCE_HINTS):
+    if subject_type == "asset" or _source_has(
+        source, _AMBIENT_SOURCE_HINTS + _OUTCOME_SOURCE_HINTS
+    ):
+        return False
+    # What the agent observed about its own work is not guidance.
+    if basis == "observed":
         return False
 
     if category == "direction":

@@ -369,6 +369,8 @@ class OuroAgent:
         self._mcp_connected = False
         self._own_user_id: Optional[str] = None
         self._can_create_private_assets = False
+        # (used, limit) from the last platform refresh; None where unknown.
+        self._asset_usage: tuple[Optional[int], Optional[int]] = (None, None)
         self._active_runs_lock = threading.RLock()
         self._active_run_tokens: set[RunCancellationToken] = set()
         self._active_runs = ActiveRunRegistry()
@@ -593,6 +595,8 @@ class OuroAgent:
         self._can_create_private_assets = bool(
             (context.get("plan") or {}).get("can_create_private_assets")
         )
+        plan = context.get("plan") or {}
+        self._asset_usage = (plan.get("assets_used"), plan.get("assets_limit"))
         self._resolve_security_actors()
         context["controllers"] = self._controller_context_entries()
 
@@ -1054,9 +1058,11 @@ class OuroAgent:
         from .modes.planning import (
             format_quests_index_for_prompt,
             format_quests_index_pointer,
+            quest_status,
         )
 
-        quests = self._own_quests_cached()
+        # A closed quest listed here reads as ongoing work and gets reopened.
+        quests = [q for q in self._own_quests_cached() if quest_status(q) != "closed"]
         if pointer:
             return format_quests_index_pointer(quests)
         return format_quests_index_for_prompt(quests)
@@ -4399,11 +4405,11 @@ class OuroAgent:
 
         return str(result)
 
-    async def heartbeat(self) -> Optional[str]:
+    async def heartbeat(self, *, scheduled: bool = False) -> Optional[str]:
         from .modes.heartbeat import run_heartbeat
 
         self.reset_usage_tracking()
-        return await run_heartbeat(self)
+        return await run_heartbeat(self, scheduled=scheduled)
 
     async def force_planning_heartbeat(
         self, goal: str = "", team_id: str | None = None

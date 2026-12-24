@@ -518,7 +518,7 @@ class AgentScheduler:
             server_module.last_heartbeat = datetime.now(timezone.utc)
             # Instructions and settings changed on Ouro apply to this heartbeat
             await self.check_in()
-            await self._agent.heartbeat()
+            await self._agent.heartbeat(scheduled=True)
             get_display().flush_pending_run_summary()
             
             job = self._scheduler.get_job(SYSTEM_HEARTBEAT_ID)

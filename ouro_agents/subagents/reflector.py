@@ -159,6 +159,9 @@ Direction memories:
 - Only use direction for explicit human guidance, plan feedback, or deliberate \
   planning decisions. Ambient platform discoveries are evidence, not direction; \
   log them as episodes when they are useful future context.
+- How a quest turned out (items resolved, views, comments, reactions) is \
+  evidence too. Never store it as direction, and never credit a conclusion \
+  drawn from it to a user who did not say it.
 - When a human explicitly bans, prohibits, or reverses something, store that as \
   a direction with strength high and stability stable, and phrase it so it \
   unambiguously supersedes older advice (name the banned thing and the date). \

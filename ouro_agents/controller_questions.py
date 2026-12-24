@@ -719,6 +719,14 @@ class ControllerQuestionManager:
             self._conversation_cache[controller_id] = conversation_id
             return conversation_id
 
+    def notify(self, text: str) -> None:
+        """Send every controller a message that needs no answer."""
+        own_id = self._own_user_id()
+        if not own_id:
+            return
+        for controller_id in self._controller_ids():
+            self._send_message(self._ensure_conversation(controller_id, own_id), text)
+
     def _send_question(self, record: ControllerQuestionRecord) -> None:
         lines = [
             f"## Controller decision `{record.question_id[:8]}`",
