@@ -14,6 +14,7 @@ from ouro_agents.controller_questions import (
     ControllerQuestionManager,
     _truncate_at_sentence,
     render_standing_controller_decisions,
+    render_unclear_reply_note,
 )
 from ouro_agents.run_context import RunContext, bind_run_context
 from ouro_agents.run_log import ControllerQuestionRecord, RunLogStore
@@ -632,3 +633,95 @@ def test_recent_tick_digest_includes_controller_decisions():
     assert "controller-decision" in digest
     assert "flagged_integrity" in digest
     assert "Applied no spinel corrections" in digest
+
+
+def _two_waiting(tmp_path, monkeypatch, messages):
+    manager, store, sent = _manager(tmp_path)
+    for index, question_id in enumerate(("aaaaaaaa-1", "bbbbbbbb-2")):
+        store.create_controller_question(
+            ControllerQuestionRecord(
+                question_id=question_id,
+                agent_name="hermes",
+                origin_run_id=f"run-{index}",
+                origin_mode="heartbeat",
+                controller_user_id="controller-1",
+                conversation_id="conv-1",
+                question=f"Question {question_id}?",
+            )
+        )
+
+    class FakeMessages:
+        def __init__(self, _client):
+            pass
+
+        def list(self, _conversation_id, limit=50):
+            if messages is None:
+                raise RuntimeError("backend down")
+            return messages
+
+    monkeypatch.setattr("ouro_agents.controller_questions.Messages", FakeMessages)
+    return manager, store, sent
+
+
+def _message(message_id, user_id, text):
+    return {"id": message_id, "turn_id": message_id, "user_id": user_id, "text": text}
+
+
+_ASK_A = _message("m1", "agent-1", "Controller decision aaaaaaaa\n\nQuestion?")
+_ASK_B = _message("m3", "agent-1", "## Controller decision `bbbbbbbb`\n\nQuestion?")
+_REPLY = _message("m9", "controller-1", "Nah, just fix it")
+
+
+def _reply(manager, text="Nah, just fix it"):
+    return manager.resolve_reply(
+        conversation_id="conv-1",
+        controller_user_id="controller-1",
+        text=text,
+        message_id="m9",
+    )
+
+
+def test_reply_without_id_answers_the_decision_just_asked(tmp_path, monkeypatch):
+    earlier = _message("m2", "controller-1", "Hold on")
+    note = _message("m4", "agent-1", "Heartbeat finished.")
+    manager, store, _ = _two_waiting(
+        tmp_path, monkeypatch, [_ASK_A, earlier, _ASK_B, note, _REPLY]
+    )
+
+    resolution = _reply(manager)
+
+    assert resolution.handled is True
+    assert resolution.question["question_id"] == "bbbbbbbb-2"
+    assert store.get_controller_question("aaaaaaaa-1")["status"] == "waiting"
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [_ASK_A, _ASK_B, _REPLY],  # two asked in a row
+        [_ASK_A, _ASK_B, _message("m5", "controller-1", "Hi"), _REPLY],  # none since
+        [_ASK_B],  # the reply is not in the page
+        None,  # messages unavailable
+    ],
+)
+def test_reply_that_fits_no_single_decision_is_left_unclear(
+    tmp_path, monkeypatch, messages
+):
+    manager, store, _ = _two_waiting(tmp_path, monkeypatch, messages)
+
+    resolution = _reply(manager)
+
+    assert resolution.handled is False
+    assert [q["question_id"] for q in resolution.unclear] == ["aaaaaaaa-1", "bbbbbbbb-2"]
+    for question_id in ("aaaaaaaa-1", "bbbbbbbb-2"):
+        assert store.get_controller_question(question_id)["status"] == "waiting"
+    note = render_unclear_reply_note(resolution.unclear)
+    assert "`aaaaaaaa`" in note and "`bbbbbbbb`" in note
+
+
+def test_quoted_id_still_wins_over_the_latest_decision(tmp_path, monkeypatch):
+    manager, _, _ = _two_waiting(tmp_path, monkeypatch, [_ASK_B, _REPLY])
+
+    resolution = _reply(manager, "Decision aaaaaaaa: go")
+
+    assert resolution.question["question_id"] == "aaaaaaaa-1"

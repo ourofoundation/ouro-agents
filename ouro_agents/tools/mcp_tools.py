@@ -260,4 +260,6 @@ def make_load_tool(
             return json.dumps(results[0])
         return json.dumps(results)
 
+    # The agent loop uses this to load a tool the model called directly.
+    load_tool.load_one = _load_one
     return load_tool

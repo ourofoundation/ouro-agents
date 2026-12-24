@@ -7,7 +7,7 @@ import logging
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 from ouro.resources.conversations import Messages
@@ -17,6 +17,7 @@ from smolagents import tool
 from .cancellation import RunCancellationToken, RunCancelled
 from .run_context import get_run_context
 from .run_log import ControllerQuestionRecord, RunLogStore
+from .utils.conversation import _is_agent_message, _message_attr, message_row
 from .uuid_v7 import uuid7_str
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,10 @@ _DECISION_ID_RE = re.compile(
     r"(?:decision\s*[:#]?\s*|\[decision\s+)([0-9a-f-]{8,36})",
     re.IGNORECASE,
 )
+
+# How ``_send_question`` heads its messages.
+_QUESTION_HEADING_RE = re.compile(r"Controller decision\s+`?([0-9a-f]{8})", re.IGNORECASE)
+_RECENT_MESSAGES = 50
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 _STOPWORDS = frozenset(
@@ -75,6 +80,9 @@ class ControllerReplyResolution:
     handled: bool
     question: Optional[dict] = None
     continued_live_run: bool = False
+    # Set when several decisions are waiting and the message fits none for
+    # certain. The chat run is told to ask instead of guessing.
+    unclear: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -167,6 +175,26 @@ def _jaccard(a: set[str], b: set[str]) -> float:
 
 def _match_fingerprint(question: str, proposed_action: str = "") -> set[str]:
     return _significant_tokens(f"{question} {proposed_action}")
+
+
+def render_unclear_reply_note(questions: list[dict]) -> str:
+    """Tell a chat run that the message may answer one of several decisions."""
+    lines = [
+        "[Runtime note, not written by the user] These controller decisions are "
+        "still waiting, and this message does not say which one it is about:",
+    ]
+    lines.extend(
+        f"- `{str(question['question_id'])[:8]}`: "
+        + _truncate_at_sentence(str(question.get("question") or ""), _LEDGER_QUESTION_MAX)
+        for question in questions
+    )
+    lines.append(
+        "If the message reads as an answer to a decision, do not act on it. Ask "
+        "which one it answers, list the choices, and ask for the reply as "
+        "`Decision <id>: <answer>`. If it is about something else, answer it "
+        "normally and leave the decisions waiting."
+    )
+    return "\n".join(lines)
 
 
 def render_standing_controller_decisions(
@@ -491,8 +519,14 @@ class ControllerQuestionManager:
             return ControllerReplyResolution(handled=False)
 
         question = self._match_question(text, pending)
+        if question is None and not decision_match:
+            question = self._question_just_asked(
+                conversation_id, pending, reply_message_id=message_id
+            )
         if question is None:
-            return ControllerReplyResolution(handled=False)
+            return ControllerReplyResolution(
+                handled=False, unclear=pending if len(pending) > 1 else []
+            )
         if not self.store.answer_controller_question(
             question["question_id"],
             answer=text.strip(),
@@ -745,6 +779,59 @@ class ControllerQuestionManager:
         else:
             members = getattr(metadata, "members", []) if metadata else []
         return {str(member) for member in members}
+
+    def _question_just_asked(
+        self,
+        conversation_id: str,
+        pending: list[dict],
+        *,
+        reply_message_id: Optional[str],
+    ) -> Optional[dict]:
+        """The one waiting decision asked since the controller last wrote.
+
+        None when none or several were asked in that stretch, or when the
+        messages cannot be read: a wrong match would approve the wrong action.
+        """
+        try:
+            messages = Messages(self._ouro_client()).list(
+                conversation_id, limit=_RECENT_MESSAGES
+            )
+            rows = [message_row(message) for message in messages]
+        except Exception:
+            logger.warning(
+                "Could not read conversation %s to match a decision reply",
+                conversation_id,
+                exc_info=True,
+            )
+            return None
+
+        # The event names the reply by message id or, failing that, turn id.
+        reply_at = next(
+            (
+                index
+                for index, row in enumerate(rows)
+                if reply_message_id
+                and reply_message_id
+                in (_message_attr(row, "id"), _message_attr(row, "turn_id"))
+            ),
+            None,
+        )
+        if reply_at is None:
+            return None
+        asked: set[str] = set()
+        own_id = self._own_user_id()
+        for row in reversed(rows[:reply_at]):
+            if not _is_agent_message(row, own_id):
+                break
+            heading = _QUESTION_HEADING_RE.search(str(_message_attr(row, "text", "")))
+            if heading:
+                asked.add(heading.group(1).lower())
+        matches = [
+            question
+            for question in pending
+            if str(question["question_id"])[:8].lower() in asked
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     @staticmethod
     def _match_question(text: str, pending: list[dict]) -> Optional[dict]:

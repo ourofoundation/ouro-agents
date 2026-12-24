@@ -59,6 +59,28 @@ class TestConversationNaming(unittest.TestCase):
 
         self.assertIsNone(title)
 
+    def test_rejects_titles_that_reply_to_the_user(self):
+        replies = [
+            "I'd love to help, but I don't actually have the ability to run shell",
+            "I can't access your files",
+            "Sure, here is a title",
+            "Could you share the error message",
+            "Let me check that",
+        ]
+        titles = [
+            "I-V curve fitting",
+            "I Ching translation notes",
+            "Let users export datasets",
+            "Surely stable Fe2P magnets",
+            "Can you melt hematite",
+            "Fix unnamed email threads",
+        ]
+        for text in replies + titles:
+            with self.subTest(text):
+                model = Mock(return_value=SimpleNamespace(content=text))
+                expected = None if text in replies else text
+                self.assertEqual(generate_conversation_name(model, "hi"), expected)
+
     def test_names_an_unnamed_conversation(self):
         conversations = Mock()
         conversations.retrieve.return_value = SimpleNamespace(name=None)

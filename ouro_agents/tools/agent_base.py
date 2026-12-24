@@ -11,7 +11,7 @@ from typing import Callable, Optional
 
 from smolagents import ActionStep, ToolCallingAgent
 from smolagents.memory import TaskStep
-from smolagents.utils import AgentGenerationError
+from smolagents.utils import AgentGenerationError, AgentToolCallError
 from smolagents.models import (
     ChatMessage,
     ChatMessageToolCall,
@@ -81,6 +81,13 @@ _REASONING_ONLY_NUDGE_OBSERVATION = (
 )
 
 
+_EMPTY_FINAL_ANSWER_ERROR = (
+    "Your final answer arrived empty, so the run has not ended. Do not call "
+    "final_answer. Write the complete final reply as your message text, in the "
+    "output format you were given, with no tool call."
+)
+
+
 class PlainTaskStep(TaskStep):
     """TaskStep that renders the user content verbatim.
 
@@ -109,6 +116,7 @@ _UNAMBIGUOUS_NULL_STRINGS = frozenset({"/null", "undefined"})
 _TOOL_CALL_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
 _FUNCTION_RE = re.compile(r"<function=([^>]+)>", re.DOTALL)
 _PARAMETER_RE = re.compile(r"<parameter=([^>]+)>(.*?)</parameter>", re.DOTALL)
+_XML_CALL_TAG_RE = re.compile(r"</?(?:function|parameter)(?:=[^>]*)?>")
 _KIMI_TOOL_CALLS_SECTION_RE = re.compile(
     r"<\|tool_calls_section_begin\|>(.*?)<\|tool_calls_section_end\|>",
     re.DOTALL,
@@ -599,6 +607,15 @@ def _parse_xml_tool_call_recovery(content: str) -> _ToolCallRecovery | None:
         arguments: dict = {}
         for param_match in _PARAMETER_RE.finditer(block):
             arguments[param_match.group(1).strip()] = param_match.group(2).strip()
+        if not arguments:
+            # The model skipped or never closed the <parameter> tags. Keep what
+            # it wrote instead of calling the tool with nothing.
+            body = _XML_CALL_TAG_RE.sub("", block[func_match.end() :]).strip()
+            parsed = parse_json_if_needed(body)
+            if func_name == "final_answer" and body:
+                arguments = {"answer": body}
+            elif isinstance(parsed, dict):
+                arguments = parsed
 
         result.append(
             ChatMessageToolCall(
@@ -1568,9 +1585,47 @@ class SanitizedToolCallingAgent(ToolCallingAgent):
             if capped != observations:
                 memory_step.observations = capped
 
+    def _load_deferred_tool(self, tool_name: str) -> str:
+        """Load a deferred tool the model called without ``load_tool``.
+
+        Goes through this run's own ``load_tool``, so it reaches only tools the
+        model could have loaded itself. Returns the name to call.
+        """
+        if tool_name in self.tools or tool_name in self.managed_agents:
+            return tool_name
+        load_one = getattr(self.tools.get("load_tool"), "load_one", None)
+        if load_one is None:
+            return tool_name
+        loaded = load_one(str(tool_name))
+        if loaded.get("status") != "loaded":
+            return tool_name
+        logger.info("Loaded deferred tool %s on direct call", tool_name)
+        return loaded["call_as"]
+
     def execute_tool_call(self, tool_name, arguments):
         self._raise_if_cancelled()
+        tool_name = self._load_deferred_tool(tool_name)
+        raw_arguments = arguments
         arguments = _repair_tool_arguments_json(arguments)
+        if (
+            tool_name == "final_answer"
+            and isinstance(arguments, dict)
+            and "answer" not in arguments
+        ):
+            if not arguments:
+                logger.warning(
+                    "final_answer arrived without an answer; raw arguments: %r",
+                    _message_preview(str(raw_arguments)),
+                )
+                raise AgentToolCallError(_EMPTY_FINAL_ANSWER_ERROR, self.logger)
+            # The model misnamed the argument, or passed the fields of its JSON
+            # result directly.
+            only = next(iter(arguments.values())) if len(arguments) == 1 else None
+            arguments = {
+                "answer": only
+                if isinstance(only, str)
+                else json.dumps(arguments, ensure_ascii=False)
+            }
         if isinstance(arguments, dict):
             available_tools = {**self.tools, **self.managed_agents}
             tool_obj = available_tools.get(tool_name)

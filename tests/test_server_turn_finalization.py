@@ -285,3 +285,52 @@ def test_paid_webhook_runs_separately_and_reports_the_persisted_reply(monkeypatc
         "/agents/chat-usage",
         {"hold_id": "hold", "reply_id": "answer", "cost_usd": 0.3},
     )
+
+
+def test_unclear_decision_reply_runs_chat_with_the_waiting_decisions(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from ouro_agents import server
+    from ouro_agents.controller_questions import ControllerReplyResolution
+    from ouro_agents.events import EventRunContext
+
+    seen = {}
+    agent = MagicMock(own_user_id="agent")
+    agent.resolve_controller_reply.return_value = ControllerReplyResolution(
+        handled=False,
+        unclear=[
+            {"question_id": "aaaaaaaa-1", "question": "Send the emails?"},
+            {"question_id": "bbbbbbbb-2", "question": "Close the quest?"},
+        ],
+    )
+
+    async def run(*, task, **kwargs):
+        seen["task"] = task
+        return "Which one?"
+
+    agent.run = run
+    monkeypatch.setattr(server, "agent_instance", agent)
+    monkeypatch.setattr(server, "reply_publisher", None)
+    monkeypatch.setattr(server, "_event_envelope", lambda _: None)
+    monkeypatch.setattr(server, "get_display", MagicMock())
+    monkeypatch.setattr(server, "TerminalRunProgress", MagicMock())
+
+    asyncio.run(
+        server._run_event_task(
+            EventRunContext(
+                event_type="new-message",
+                task="Nah, just fix it",
+                mode=SimpleNamespace(value="chat"),
+                conversation_id="room",
+                user_id="controller",
+                actor_user_id="controller",
+                event_text="Nah, just fix it",
+                source_id="m9",
+            )
+        )
+    )
+
+    assert seen["task"].startswith("Nah, just fix it\n\n[Runtime note")
+    assert "`aaaaaaaa`: Send the emails?" in seen["task"]
+    assert "`bbbbbbbb`: Close the quest?" in seen["task"]

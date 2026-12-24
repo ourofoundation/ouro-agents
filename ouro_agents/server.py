@@ -5,6 +5,7 @@ import math
 import os
 import time
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, Optional
@@ -19,6 +20,7 @@ from .agent import OuroAgent
 from .cancellation import RunCancellationToken, RunCancelled
 from .cli_progress import TerminalRunProgress
 from .config import OuroAgentsConfig, RunMode
+from .controller_questions import render_unclear_reply_note
 from .display import OuroDisplay, get_display, set_display
 from .event_pool import EventPool
 from .event_registry import is_chat_event
@@ -936,12 +938,17 @@ async def _run_event_task(event_run: EventRunContext) -> None:
         return
 
     if event_run.event_type == "new-message":
-        resolution = _resolve_controller_decision_event(event_run)
+        resolution = await asyncio.to_thread(
+            _resolve_controller_decision_event, event_run
+        )
         if resolution is not None and resolution.handled:
             await _mark_event_notifications_read(event_run)
             if not resolution.continued_live_run and resolution.question:
                 await _resume_controller_question(resolution.question)
             return
+        if resolution is not None and resolution.unclear:
+            note = render_unclear_reply_note(resolution.unclear)
+            event_run = replace(event_run, task=f"{event_run.task}\n\n{note}")
 
     # Cleanup events: deterministic, no LLM. Handle synchronously and return
     # before any of the LLM run-path setup.
@@ -1515,7 +1522,9 @@ async def process_event(body: Dict[str, Any], background_tasks: BackgroundTasks)
     # Controller decision replies bypass event pooling so a live run can continue
     # within the short prompt-cache window.
     if event_run.event_type == "new-message":
-        resolution = _resolve_controller_decision_event(event_run)
+        resolution = await asyncio.to_thread(
+            _resolve_controller_decision_event, event_run
+        )
         if resolution is not None and resolution.handled:
             if event_run.notification_ids:
                 background_tasks.add_task(_mark_event_notifications_read, event_run)
