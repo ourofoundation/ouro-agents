@@ -189,8 +189,10 @@ fixed two-post catalog and in-memory storage keep user data off the wire.
 LIVE_ASSISTANT_BENCHMARK=1 node_modules/.bin/vitest run tests/integration/assistant-benchmark.test.ts
 ```
 
-Each of the eight tasks runs twice. To run a subset, select names from
-`BENCH_TASKS=verify,compare,skill,review,csv,post,html,soul`. The benchmark stops starting
+Each of the thirteen tasks runs twice. To run a subset, select names from
+`BENCH_TASKS=verify,compare,skill,review,csv,post,html,soul,vague-quest,vague-post,vague-tool,named-quest,answered-quest`.
+The `vague-` tasks fail if Creator calls a tool instead of asking what the
+author means. The benchmark stops starting
 new requests once reported usage reaches $1.50 per invocation or a call
 lacks cost data. An in-flight completion can exceed that threshold.
 
