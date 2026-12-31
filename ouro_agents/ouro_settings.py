@@ -16,12 +16,14 @@ Settings sit on top of the local config and can do exactly these things:
   ``${NAME}`` instead of holding credentials.
 
 Variables are values the controllers give the agent by name (an API key, a
-token). They fill those ``${NAME}`` and are set in the agent's environment,
-where they never replace a variable the machine already sets.
+token). They alone fill those ``${NAME}``: the machine's own environment
+never does. They are also set in the agent's environment, where they never
+replace a variable the machine already sets.
 
-A server with a command runs as the agent's user, outside the sandbox, so
-controllers on Ouro can run programs on this machine. ``security.ouro_tools:
-false`` refuses servers and variables from Ouro altogether. Whatever Ouro sends is checked
+A server with a command would run as the agent's user, outside the sandbox, so
+one from Ouro starts only where the agent's own config says so
+(``security.ouro_commands: true``). ``security.ouro_tools: false`` refuses
+servers and variables from Ouro altogether. Whatever Ouro sends is checked
 again here, and anything else is dropped. Removing a setting on Ouro puts the
 local config back.
 
@@ -62,13 +64,19 @@ _MAX_ENV = 20
 _MAX_ARGS = 30
 _MAX_VARIABLES = 50
 _MAX_VARIABLE_CHARS = 8000
-# Names the machine or the harness already gives a meaning to
+# Names the machine or the harness already gives a meaning to. Some decide
+# which code runs here (where npx and uvx fetch packages, what git calls) or
+# where the agent's own keys are sent (a provider's base URL).
+# agents.is_reserved_variable on Ouro keeps the same list.
 _RESERVED_VARIABLE_RE = re.compile(
-    r"^(OURO_|LD_|DYLD_|PYTHON|GIT_CONFIG|DOCKER_|CONTAINER|XDG_|LC_)"
+    r"^(OURO_|LD_|DYLD_|PYTHON|DOCKER_|CONTAINER|XDG_|LC_|NODE_|NPM_CONFIG_"
+    r"|UV_|PIP_|PERL|RUBY|GIT_(CONFIG|SSH|EXEC_PATH|ASKPASS|PROXY|EDITOR"
+    r"|PAGER|TEMPLATE|EXTERNAL|DIR|WORK_TREE))"
+    r"|_(API_BASE|BASE_URL)$"
 )
 _RESERVED_VARIABLES = frozenset(
     "PATH HOME USER LOGNAME SHELL LANG TMPDIR IFS ENV BASH_ENV ENV_FILE "
-    "WORKSPACE_ROOT WORKSPACE_MOUNT NODE_OPTIONS HTTP_PROXY HTTPS_PROXY "
+    "CONFIG_FILE WORKSPACE_ROOT WORKSPACE_MOUNT GH_HOST HTTP_PROXY HTTPS_PROXY "
     "ALL_PROXY NO_PROXY SSL_CERT_FILE SSL_CERT_DIR REQUESTS_CA_BUNDLE "
     "CURL_CA_BUNDLE".split()
 )
@@ -242,7 +250,7 @@ def _clean_tool_servers(raw: Any) -> dict[str, dict[str, Any]]:
 
 
 def is_reserved_variable(name: str) -> bool:
-    return name in _RESERVED_VARIABLES or bool(_RESERVED_VARIABLE_RE.match(name))
+    return name in _RESERVED_VARIABLES or bool(_RESERVED_VARIABLE_RE.search(name))
 
 
 def clean_variables(raw: Any) -> dict[str, str]:

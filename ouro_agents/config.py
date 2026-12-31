@@ -688,16 +688,16 @@ class SecurityConfig(BaseModel):
     # (the /agents page). False keeps it to the two lists above.
     ouro_roles: bool = True
     # Also take tool servers and variables from its controllers on Ouro: they
-    # can add a server (by URL, or a command this machine runs), change or
+    # can add a server by URL (or a command, with ouro_commands), change or
     # remove the ones below, and give it variables. False keeps the agent to
     # the servers and environment it has here; they can still turn those off.
     ouro_tools: bool = True
     # Also start tool servers its controllers define on Ouro with a command.
-    # Such a server runs as this agent's user, outside the sandbox, so its
-    # controllers on Ouro can run programs on this machine. False refuses
-    # those: they can still add servers by URL, and turn off or remove the
-    # command servers defined below.
-    ouro_commands: bool = True
+    # Such a server runs as this agent's user, outside the sandbox, so with
+    # True anyone who controls the agent on Ouro, or gets into Ouro, can run
+    # programs on this machine. False refuses those: they can still add
+    # servers by URL, and turn off or remove the command servers defined below.
+    ouro_commands: bool = False
 
     # Runtime-resolved, never read from / written to config files. Populated by
     # the agent at startup from ``controllers`` / ``trusted``.

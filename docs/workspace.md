@@ -158,8 +158,8 @@ kept on Ouro is reached by URL over streamable HTTP (https, or http on this
 machine) or started with a command; one with the name of a server in
 `mcp_servers` takes its place (keeping that server's `env`), and a server in
 `mcp_servers` can be removed there too (`ouro` excepted). A command from Ouro
-is not started when `security.ouro_commands` is false: the page
-says so and the config file's own server, if any, stays. A server is connected as soon as the agent hears
+is started only when `security.ouro_commands` is true (it is false unless the
+agent's config says otherwise): the page says so and the config file's own server, if any, stays. A server is connected as soon as the agent hears
 of it, tried again at each check-in if it didn't connect, and dropped when it
 is removed. One named like a server in the agent's own config is left out. The
 heartbeat may use servers from Ouro alongside `heartbeat.servers`.
@@ -169,7 +169,8 @@ headers name variables as `${NAME}` (only variables from Ouro fill them, never
 this machine's environment), and each variable is set in the agent's
 environment unless the machine already sets that name, which keeps its own
 value. Names the machine or the harness gives a meaning to (`PATH`, `OURO_*`,
-`PYTHON*`, proxies and the like) are refused. The code sandbox sees a variable
+`PYTHON*`, proxies, package registries, a provider's `*_BASE_URL` and the like)
+are refused. The code sandbox sees a variable
 only when `sandbox.env_allowlist` names it. Values are cached in
 `protected/variables.json`, readable by the agent's user alone and hidden from
 the sandbox, and are masked in everything the agent reports. The status report

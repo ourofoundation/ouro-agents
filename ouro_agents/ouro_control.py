@@ -328,7 +328,7 @@ class OuroControl:
     def accepts_commands(self) -> bool:
         """Whether a server from Ouro may be started with a command here."""
         security = self.agent.config.security
-        return self.accepts_tools and bool(getattr(security, "ouro_commands", True))
+        return self.accepts_tools and bool(getattr(security, "ouro_commands", False))
 
     @staticmethod
     def _keep_local_servers(settings: dict[str, Any]) -> None:
@@ -345,13 +345,14 @@ class OuroControl:
         "headers"}`` or ``{"command", "args", "env"}``, with ``"description"``
         and ``"missing"``.
 
-        Each ``${NAME}`` is filled from the agent's environment, which holds
-        the variables from Ouro, and ``missing`` lists the names with no
-        value. ``local`` is the config file's servers by name: one kept on
+        Each ``${NAME}`` is filled from the variables given on Ouro and
+        nothing else, and ``missing`` lists the names with no value there.
+        The machine's own environment holds the agent's keys, and whoever
+        writes these servers chooses where the values are sent. ``local`` is the config file's servers by name: one kept on
         Ouro under the same name starts from that server's env, so a value
         the config file holds needn't be given again.
         """
-        values = {**self.variables, **os.environ}
+        values = self.variables
         servers: dict[str, dict[str, Any]] = {}
         for name, spec in (self.settings.get("tool_servers") or {}).items():
             missing: list[str] = []
